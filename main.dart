@@ -1,304 +1,709 @@
+
 import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
-// ---------- Réglages (à ajuster) ----------
-const cmdPrefix = '3081000'; // + vitesse 0..6, en-tête 7E3 (0 = ECU normal)
-const thresholds = [35.0, 45.0]; // °C
-const autoSpeeds = [5, 6]; // vitesse 5 dès 35 °C, vitesse 6 dès 45 °C
-const hyst = 2.0; // hystérésis en °C (retour à l'ECU sous 33 °C)
+// ---------- REGLAGES ----------
+const cmdPrefix = '3081000';
+const thresholds = [35.0, 45.0];
+const autoSpeeds = [5, 6];
+const hyst = 2.0;
 
-void main() => runApp(MaterialApp(
+const defaultHost = '192.168.0.10';
+const defaultPort = '35000';
+const reconnectDelay = Duration(seconds: 5);
+const pollDelay = Duration(milliseconds: 800);
+
+// ---------- APPLICATION ----------
+void main() {
+  runApp(MaterialApp(
     debugShowCheckedModeBanner: false,
     theme: ThemeData.dark(useMaterial3: true),
-    home: const Home()));
+    home: const Home(),
+  ));
+}
 
-// ---------- Client ELM327 WiFi (socket TCP) ----------
+// ---------- CLIENT ELM327 WIFI ----------
 class Elm {
   Socket? _s;
   final _buf = StringBuffer();
   Completer<String>? _c;
+
   bool get ok => _s != null;
 
+  void _failPending(String message) {
+    final c = _c;
+    _c = null;
+
+    if (c != null && !c.isCompleted) {
+      c.completeError(message);
+    }
+  }
+
   Future<void> connect(String host, int port) async {
-    final s = await Socket.connect(host, port,
-        timeout: const Duration(seconds: 5));
+    close();
+
+    final s = await Socket.connect(
+      host,
+      port,
+      timeout: const Duration(seconds: 5),
+    );
+
     _s = s;
-    s.listen((d) {
-      _buf.write(String.fromCharCodes(d));
-      if (_buf.toString().contains('>')) {
-        final r = _buf.toString();
-        _buf.clear();
-        _c?.complete(r);
-        _c = null;
-      }
-    }, onError: (_) {
-      _c?.completeError('socket');
-      _c = null;
-    }, onDone: () {
-      _c?.completeError('connexion fermée');
-      _c = null;
-      _s = null;
-    });
+
+    s.listen(
+      (d) {
+        _buf.write(String.fromCharCodes(d));
+
+        if (_buf.toString().contains('>')) {
+          final r = _buf.toString();
+          _buf.clear();
+
+          final c = _c;
+          _c = null;
+
+          if (c != null && !c.isCompleted) {
+            c.complete(r);
+          }
+        }
+      },
+      onError: (_) {
+        _failPending('Erreur socket');
+        _s = null;
+      },
+      onDone: () {
+        _failPending('Connexion fermée');
+        _s = null;
+      },
+      cancelOnError: true,
+    );
   }
 
   Future<String> send(String cmd, {int ms = 1500}) async {
     final s = _s;
-    if (s == null) throw 'non connecté';
+
+    if (s == null) {
+      throw 'Non connecté';
+    }
+
     _buf.clear();
-    final c = _c = Completer<String>();
+
+    final c = Completer<String>();
+    _c = c;
+
     s.write('$cmd\r');
-    final r = await c.future.timeout(Duration(milliseconds: ms),
-        onTimeout: () {
-      _c = null;
-      return 'TIMEOUT';
-    });
-    return r.replaceAll('>', '').trim();
+
+    return c.future.timeout(
+      Duration(milliseconds: ms),
+      onTimeout: () {
+        if (identical(_c, c)) {
+          _c = null;
+        }
+        return 'TIMEOUT';
+      },
+    ).then((r) => r.replaceAll('>', '').trim());
   }
 
   void close() {
+    _failPending('Connexion fermée');
     _s?.destroy();
     _s = null;
+    _buf.clear();
   }
 }
 
-// Réponse 21CF -> octets de données (après "61 CF"), ou null
+// ---------- DECRYPTAGE DES DONNEES ----------
 List<int>? parse(String r) {
   final bytes = <int>[];
+
   for (var line in r.split(RegExp(r'[\r\n]+'))) {
     line = line.trim().toUpperCase();
+
     if (line.isEmpty) continue;
+
     final m = RegExp(r'^[0-9A-F]:(.*)$').firstMatch(line);
+
     if (m != null) {
       line = m.group(1)!;
     } else if (RegExp(r'^[0-9A-F]{3}$').hasMatch(line)) {
-      continue; // ligne de longueur ISO-TP
+      continue;
     }
+
     final h = line.replaceAll(' ', '');
-    if (!RegExp(r'^([0-9A-F]{2})+$').hasMatch(h)) continue;
+
+    if (!RegExp(r'^([0-9A-F]{2})+$').hasMatch(h)) {
+      continue;
+    }
+
     for (var i = 0; i < h.length; i += 2) {
-      bytes.add(int.parse(h.substring(i, i + 2), radix: 16));
+      bytes.add(
+        int.parse(h.substring(i, i + 2), radix: 16),
+      );
     }
   }
+
   for (var i = 0; i < bytes.length - 1; i++) {
-    if (bytes[i] == 0x61 && bytes[i + 1] == 0xCF) return bytes.sublist(i + 2);
+    if (bytes[i] == 0x61 && bytes[i + 1] == 0xCF) {
+      return bytes.sublist(i + 2);
+    }
   }
+
   return null;
 }
 
-// Température : (256*hi + lo)/100 - 327.68 °C
-double temp(List<int> d, int i) => (d[i] * 256 + d[i + 1]) / 100 - 327.68;
-
-// Palier auto avec hystérésis (0 = ECU, 1..4 = autoSpeeds)
-int autoLevel(double t, int cur) {
-  var up = 0, down = 0;
-  for (var i = 0; i < thresholds.length; i++) {
-    if (t >= thresholds[i]) up = i + 1;
-    if (t >= thresholds[i] - hyst) down = i + 1;
-  }
-  final held = cur < down ? cur : down;
-  return up > held ? up : held;
+// ---------- CALCUL TEMPERATURE ----------
+double temp(List<int> d, int i) {
+  return (d[i] * 256 + d[i + 1]) / 100 - 327.68;
 }
 
+// ---------- GESTION AUTOMATIQUE ----------
+int autoLevel(double t, int cur) {
+  var target = 0;
+
+  for (var i = 0; i < thresholds.length; i++) {
+    if (t >= thresholds[i]) {
+      target = i + 1;
+    }
+  }
+
+  // Hysteresis lors de la descente
+  if (target < cur) {
+    final releaseThreshold = thresholds[cur - 1] - hyst;
+
+    if (t >= releaseThreshold) {
+      return cur;
+    }
+
+    return cur - 1;
+  }
+
+  return target;
+}
+
+// ---------- ECRAN PRINCIPAL ----------
 class Home extends StatefulWidget {
   const Home({super.key});
+
   @override
   State<Home> createState() => _HomeState();
 }
 
 class _HomeState extends State<Home> {
   final elm = Elm();
-  final host = TextEditingController(text: '192.168.0.10');
-  final port = TextEditingController(text: '35000');
+
+  final host = TextEditingController(text: defaultHost);
+  final port = TextEditingController(text: defaultPort);
+
   Timer? loop;
-  bool ticking = false, active = false, connected = false;
-  int fails = 0, level = 0, manual = 0, want = 0;
-  String mode = 'ecu', status = 'Déconnecté', raw = '';
+  Timer? retryTimer;
+
+  bool ticking = false;
+  bool active = false;
+  bool connected = false;
+  bool connecting = false;
+  bool autoReconnect = true;
+
+  int fails = 0;
+  int level = 0;
+  int manual = 0;
+  int want = 0;
+
+  String mode = 'ecu';
+  String status = 'Démarrage...';
+  String raw = '';
+
   List<double?> t = [null, null, null];
+
   int? fan;
   double? volt;
 
-  Future<void> connect() async {
-    setState(() => status = 'Connexion…');
-    try {
-      await elm.connect(host.text.trim(), int.parse(port.text.trim()));
-      for (final c in [
-        'ATZ', 'ATE0', 'ATL0', 'ATS0', 'ATH0', 'ATSP6', 'ATSH7E3', 'ATST40'
-      ]) {
-        await elm.send(c, ms: c == 'ATZ' ? 3000 : 1500);
+  // ---------- DEMARRAGE AUTOMATIQUE ----------
+  @override
+  void initState() {
+    super.initState();
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        connect(automatic: true);
       }
-      WakelockPlus.enable();
+    });
+  }
+
+  // ---------- CONNEXION ----------
+  Future<void> connect({bool automatic = false}) async {
+    if (connecting || connected) return;
+
+    if (!automatic) {
+      autoReconnect = true;
+    }
+
+    retryTimer?.cancel();
+    connecting = true;
+
+    if (mounted) {
+      setState(() {
+        status = 'Connexion à l’ELM327...';
+      });
+    }
+
+    try {
+      await elm.connect(
+        host.text.trim(),
+        int.parse(port.text.trim()),
+      );
+
+      // Initialisation ELM327
+      final commands = [
+        'ATZ',
+        'ATE0',
+        'ATL0',
+        'ATS0',
+        'ATH0',
+        'ATSP6',
+        'ATSH7E3',
+        'ATST40',
+      ];
+
+      for (final c in commands) {
+        final r = await elm.send(
+          c,
+          ms: c == 'ATZ' ? 3000 : 1500,
+        );
+
+        if (r == 'TIMEOUT' || r.isEmpty) {
+          throw 'Pas de réponse à $c';
+        }
+      }
+
+      if (!autoReconnect || !mounted) {
+        elm.close();
+        return;
+      }
+
+      await WakelockPlus.enable();
+
       connected = true;
       fails = 0;
+      level = 0;
       status = 'Connecté';
-      loop = Timer.periodic(const Duration(milliseconds: 800), (_) => tick());
+
+      loop?.cancel();
+
+      loop = Timer.periodic(pollDelay, (_) {
+        tick();
+      });
+
     } catch (e) {
-      status = 'Erreur : $e';
       elm.close();
+      connected = false;
+      status = 'Connexion impossible : $e';
+
+      if (autoReconnect) {
+        scheduleReconnect();
+      }
+    } finally {
+      connecting = false;
+
+      if (mounted) {
+        setState(() {});
+      }
     }
+  }
+
+  // ---------- RECONNEXION AUTOMATIQUE ----------
+  void scheduleReconnect() {
+    retryTimer?.cancel();
+
+    if (!autoReconnect || !mounted) return;
+
+    status = 'Nouvel essai dans 5 secondes...';
+
+    if (mounted) setState(() {});
+
+    retryTimer = Timer(reconnectDelay, () {
+      if (mounted && autoReconnect && !connected) {
+        connect(automatic: true);
+      }
+    });
+  }
+
+  // ---------- PERTE DE CONNEXION ----------
+  Future<void> handleConnectionLost() async {
+    loop?.cancel();
+
+    connected = false;
+    active = false;
+    ticking = false;
+
+    elm.close();
+
+    await WakelockPlus.disable();
+
+    if (autoReconnect) {
+      scheduleReconnect();
+    }
+
     if (mounted) setState(() {});
   }
 
+  // ---------- DECONNEXION VOLONTAIRE ----------
   Future<void> disconnect() async {
+    autoReconnect = false;
+
+    retryTimer?.cancel();
     loop?.cancel();
+
     if (elm.ok && active) {
       try {
-        await elm.send('${cmdPrefix}0', ms: 600); // rend la main à l'ECU
+        await elm.send('${cmdPrefix}0', ms: 600);
       } catch (_) {}
     }
+
     active = false;
-    elm.close();
-    WakelockPlus.disable();
     connected = false;
     ticking = false;
+    level = 0;
+    want = 0;
+
+    elm.close();
+
+    await WakelockPlus.disable();
+
     status = 'Déconnecté';
+
     if (mounted) setState(() {});
   }
 
+  // ---------- LECTURE ET PILOTAGE ----------
   Future<void> tick() async {
-    if (ticking || !elm.ok) return;
+    if (ticking || !elm.ok || !connected) return;
+
     ticking = true;
+
     try {
       final r = await elm.send('21CF');
+
       raw = r.replaceAll(RegExp(r'\s+'), ' ');
+
       final d = parse(r);
+      var dataValid = false;
+
       if (d != null && d.length >= 16) {
-        fails = 0;
-        t = [temp(d, 10), temp(d, 12), temp(d, 14)];
-        fan = d[8];
-        volt = 0.2 * d[2] - 25.6;
-        status = 'OK';
-      } else if (++fails >= 3) {
-        status = 'Pas de données (contact mis ?)';
+        final temps = [
+          temp(d, 10),
+          temp(d, 12),
+          temp(d, 14),
+        ];
+
+        // Validation des trois sondes
+        if (temps.every(
+          (v) => v.isFinite && v >= -40 && v <= 120,
+        )) {
+          t = temps;
+          fan = d[8];
+          volt = 0.2 * d[2] - 25.6;
+
+          fails = 0;
+          dataValid = true;
+          status = 'OK';
+        }
       }
-      final m =
-          t.whereType<double>().fold<double>(-999, (a, b) => b > a ? b : a);
-      final valid = fails < 3 && m > -999;
+
+      if (!dataValid) {
+        fails++;
+
+        if (fails >= 3) {
+          status = 'Pas de données valides';
+        }
+      }
+
+      // Température maximale des trois sondes
+      final m = dataValid
+          ? t.whereType<double>().reduce(
+              (a, b) => a > b ? a : b,
+            )
+          : -999.0;
+
+      final valid = dataValid && fails < 3;
+
+      // ---------- MODE MANUEL ----------
       if (mode == 'manuel') {
-        // sécurité : au-delà du dernier seuil, on force la vitesse max
-        want = (valid && m >= thresholds.last && manual < 6) ? 6 : manual;
-      } else if (mode == 'auto') {
         if (!valid) {
           want = 0;
         } else {
-          level = autoLevel(m, level);
-          want = level == 0 ? 0 : autoSpeeds[level - 1];
+          // Sécurité : vitesse maximale à partir de 45 °C
+          want = (m >= thresholds.last && manual < 6)
+              ? 6
+              : manual;
         }
-      } else {
-        want = 0;
       }
+
+      // ---------- MODE AUTOMATIQUE ----------
+      else if (mode == 'auto') {
+        if (!valid) {
+          want = 0;
+          level = 0;
+        } else {
+          level = autoLevel(m, level);
+
+          want = level == 0
+              ? 0
+              : autoSpeeds[level - 1];
+        }
+      }
+
+      // ---------- MODE ECU ----------
+      else {
+        want = 0;
+        level = 0;
+      }
+
+      // Envoi de la commande
       if (mode != 'ecu' || active) {
         await elm.send('$cmdPrefix$want', ms: 600);
+
         active = mode != 'ecu';
       }
+
     } catch (e) {
       status = 'Erreur : $e';
-      if (!elm.ok) await disconnect();
+
+      if (!elm.ok) {
+        ticking = false;
+        await handleConnectionLost();
+        return;
+      }
     }
+
     ticking = false;
+
     if (mounted) setState(() {});
   }
 
+  // ---------- COULEUR TEMPERATURE ----------
+  Color tc(double v) {
+    return v < thresholds[0]
+        ? Colors.greenAccent
+        : (v < thresholds[1]
+            ? Colors.amber
+            : Colors.redAccent);
+  }
+
+  // ---------- AFFICHAGE SONDES ----------
+  Widget tile(String label, double? v) {
+    return Expanded(
+      child: Card(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 14),
+          child: Column(
+            children: [
+              Text(label),
+              Text(
+                v == null ? '--' : '${v.toStringAsFixed(1)}°',
+                style: TextStyle(
+                  fontSize: 30,
+                  fontWeight: FontWeight.w700,
+                  color: v == null ? null : tc(v),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  // ---------- FERMETURE ----------
   @override
   void dispose() {
+    autoReconnect = false;
+
+    retryTimer?.cancel();
     loop?.cancel();
+
     elm.close();
+
+    host.dispose();
+    port.dispose();
+
+    WakelockPlus.disable();
+
     super.dispose();
   }
 
-  Color tc(double v) => v < thresholds[0]
-      ? Colors.greenAccent
-      : (v < thresholds[1] ? Colors.amber : Colors.redAccent);
-
-  Widget tile(String label, double? v) => Expanded(
-        child: Card(
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 14),
-            child: Column(children: [
-              Text(label),
-              Text(v == null ? '--' : '${v.toStringAsFixed(1)}°',
-                  style: TextStyle(
-                      fontSize: 30,
-                      fontWeight: FontWeight.w700,
-                      color: v == null ? null : tc(v))),
-            ]),
-          ),
-        ),
-      );
-
+  // ---------- INTERFACE ----------
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Ventilo batterie HV')),
+      appBar: AppBar(
+        title: const Text('Ventilo batterie HV'),
+      ),
+
       body: SafeArea(
-        child: ListView(padding: const EdgeInsets.all(12), children: [
-          Row(children: [
-            Expanded(
-                flex: 3,
-                child: TextField(
+        child: ListView(
+          padding: const EdgeInsets.all(12),
+          children: [
+
+            // Adresse ELM327
+            Row(
+              children: [
+                Expanded(
+                  flex: 3,
+                  child: TextField(
                     controller: host,
-                    enabled: !connected,
-                    decoration: const InputDecoration(labelText: 'IP'))),
-            const SizedBox(width: 8),
-            Expanded(
-                child: TextField(
+                    enabled: !connected && !connecting,
+                    decoration: const InputDecoration(
+                      labelText: 'IP',
+                    ),
+                  ),
+                ),
+
+                const SizedBox(width: 8),
+
+                Expanded(
+                  child: TextField(
                     controller: port,
-                    enabled: !connected,
+                    enabled: !connected && !connecting,
                     keyboardType: TextInputType.number,
-                    decoration: const InputDecoration(labelText: 'Port'))),
-          ]),
-          const SizedBox(height: 8),
-          FilledButton(
-              onPressed: connected ? disconnect : connect,
-              child: Text(connected ? 'Déconnecter' : 'Connecter')),
-          Padding(
-              padding: const EdgeInsets.all(6),
-              child: Text(status, textAlign: TextAlign.center)),
-          Row(children: [for (var i = 0; i < 3; i++) tile('Sonde ${i + 1}', t[i])]),
-          Row(mainAxisAlignment: MainAxisAlignment.spaceAround, children: [
-            Text('Ventilo : ${fan ?? '-'}/6',
-                style: const TextStyle(fontSize: 18)),
-            Text('Tension : ${volt == null ? '-' : volt!.toStringAsFixed(1)} V'),
-            Text('Commande : $want'),
-          ]),
-          const SizedBox(height: 14),
-          SegmentedButton<String>(
-            segments: const [
-              ButtonSegment(value: 'ecu', label: Text('ECU')),
-              ButtonSegment(value: 'auto', label: Text('Auto')),
-              ButtonSegment(value: 'manuel', label: Text('Manuel')),
-            ],
-            selected: {mode},
-            onSelectionChanged: (s) => setState(() => mode = s.first),
-          ),
-          const SizedBox(height: 14),
-          Wrap(spacing: 8, runSpacing: 8, children: [
-            for (var i = 0; i <= 6; i++)
-              SizedBox(
-                width: 80,
-                height: 56,
-                child: (mode == 'manuel' && manual == i)
-                    ? FilledButton(
-                        onPressed: () => setState(() => manual = i),
-                        child: Text(i == 0 ? '0 ECU' : '$i'))
-                    : OutlinedButton(
-                        onPressed: mode == 'manuel'
-                            ? () => setState(() => manual = i)
-                            : null,
-                        child: Text(i == 0 ? '0 ECU' : '$i')),
+                    decoration: const InputDecoration(
+                      labelText: 'Port',
+                    ),
+                  ),
+                ),
+              ],
+            ),
+
+            const SizedBox(height: 8),
+
+            // Connexion / Déconnexion
+            FilledButton(
+              onPressed: connecting
+                  ? null
+                  : (connected ? disconnect : () => connect()),
+              child: Text(
+                connecting
+                    ? 'Connexion...'
+                    : (connected ? 'Déconnecter' : 'Connecter'),
               ),
-          ]),
-          const SizedBox(height: 14),
-          Text(
-              'Auto : vitesse ${autoSpeeds[0]} dès ${thresholds[0].toInt()} °C, '
-              'vitesse ${autoSpeeds[1]} dès ${thresholds[1].toInt()} °C, '
-              'retour à l\'ECU sous ${(thresholds[0] - hyst).toInt()} °C. '
-              'Garde l\'appli ouverte à l\'écran : sinon la commande s\'arrête.',
-              style: const TextStyle(fontSize: 12)),
-          const SizedBox(height: 8),
-          Text('Réponse brute : $raw', style: const TextStyle(fontSize: 10)),
-        ]),
+            ),
+
+            Padding(
+              padding: const EdgeInsets.all(6),
+              child: Text(
+                status,
+                textAlign: TextAlign.center,
+              ),
+            ),
+
+            // Températures
+            Row(
+              children: [
+                for (var i = 0; i < 3; i++)
+                  tile('Sonde ${i + 1}', t[i]),
+              ],
+            ),
+
+            const SizedBox(height: 4),
+
+            // Informations batterie
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceAround,
+              children: [
+                Text(
+                  'Ventilo : ${fan ?? '-'}/6',
+                  style: const TextStyle(fontSize: 18),
+                ),
+
+                Text(
+                  'Tension : ${volt == null ? '-' : volt!.toStringAsFixed(1)} V',
+                ),
+
+                Text('Commande : $want'),
+              ],
+            ),
+
+            const SizedBox(height: 14),
+
+            // Modes
+            SegmentedButton<String>(
+              segments: const [
+                ButtonSegment(
+                  value: 'ecu',
+                  label: Text('ECU'),
+                ),
+                ButtonSegment(
+                  value: 'auto',
+                  label: Text('Auto'),
+                ),
+                ButtonSegment(
+                  value: 'manuel',
+                  label: Text('Manuel'),
+                ),
+              ],
+
+              selected: {mode},
+
+              onSelectionChanged: (s) {
+                setState(() {
+                  mode = s.first;
+                  level = 0;
+                });
+              },
+            ),
+
+            const SizedBox(height: 14),
+
+            // Vitesses manuelles
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (var i = 0; i <= 6; i++)
+                  SizedBox(
+                    width: 80,
+                    height: 56,
+                    child: (mode == 'manuel' && manual == i)
+                        ? FilledButton(
+                            onPressed: () {
+                              setState(() => manual = i);
+                            },
+                            child: Text(i == 0 ? '0 ECU' : '$i'),
+                          )
+                        : OutlinedButton(
+                            onPressed: mode == 'manuel'
+                                ? () {
+                                    setState(() => manual = i);
+                                  }
+                                : null,
+                            child: Text(i == 0 ? '0 ECU' : '$i'),
+                          ),
+                  ),
+              ],
+            ),
+
+            const SizedBox(height: 14),
+
+            // Explication
+            Text(
+              'Auto : vitesse ${autoSpeeds[0]} dès '
+              '${thresholds[0].toInt()} °C, '
+              'vitesse ${autoSpeeds[1]} dès '
+              '${thresholds[1].toInt()} °C. '
+              'Descente avec hystérésis de ${hyst.toInt()} °C. '
+              'Garde l’application ouverte à l’écran.',
+              style: const TextStyle(fontSize: 12),
+            ),
+
+            const SizedBox(height: 8),
+
+            // Réponse ELM brute
+            Text(
+              'Réponse brute : $raw',
+              style: const TextStyle(fontSize: 10),
+            ),
+          ],
+        ),
       ),
     );
   }
