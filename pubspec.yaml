@@ -1,0 +1,12 @@
+name: prius_fan
+description: Controle du ventilo batterie HV Prius 2 via ELM327 WiFi
+publish_to: none
+version: 0.1.0+1
+environment:
+  sdk: '>=3.0.0 <4.0.0'
+dependencies:
+  flutter:
+    sdk: flutter
+  wakelock_plus: ^1.2.8
+flutter:
+  uses-material-design: true
