@@ -209,7 +209,9 @@ class _HomeState extends State<Home> {
   int manual = 0;
   int want = 0;
 
-  String mode = 'ecu';
+  // MODE AUTO PAR DEFAUT
+  String mode = 'auto';
+
   String status = 'Démarrage...';
   String raw = '';
 
@@ -286,7 +288,7 @@ class _HomeState extends State<Home> {
       connected = true;
       fails = 0;
       level = 0;
-      status = 'Connecté';
+      status = 'Connecté - Mode Auto';
 
       loop?.cancel();
 
@@ -537,7 +539,7 @@ class _HomeState extends State<Home> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Ventilo batterie HV'),
+        title: const Text('Gestion ventilos by Toto'),
       ),
 
       body: SafeArea(
