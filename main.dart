@@ -6,14 +6,14 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 
 // ---------- REGLAGES ----------
 const cmdPrefix = '3081000';
-const thresholds = [35.0, 45.0];
+const thresholds = [33.0, 45.0];
 const autoSpeeds = [5, 6];
-const hyst = 2.0;
+const hyst = 3.0;
 
 const defaultHost = '192.168.0.10';
 const defaultPort = '35000';
 const reconnectDelay = Duration(seconds: 5);
-const pollDelay = Duration(milliseconds: 800);
+const pollDelay = Duration(milliseconds: 500);
 
 // ---------- APPLICATION ----------
 void main() {
