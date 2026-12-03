@@ -1,4 +1,3 @@
-
 import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
@@ -8,18 +7,25 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 // ---------- REGLAGES ----------
 const cmdPrefix = '3081000';
 
-const thresholds = [18.0, 23.0, 32.0, 38.0];
-const autoSpeeds = [3, 4, 5, 6];
+const normalThresholds = [18.0, 23.0, 32.0, 38.0];
+const normalSpeeds = [3, 4, 5, 6];
 
-const hyst = 3.0;
+const powerThresholds = [25.0, 30.0];
+const powerSpeeds = [5, 6];
+
+const hyst = 2.0;
+
+// [MODIF] Nombre de trames ratées consécutives tolérées
+// avant de considérer les données perdues (le ventilo garde sa vitesse).
+const maxFails = 3;
 
 const defaultHost = '192.168.0.10';
 const defaultPort = '35000';
 
 const reconnectDelay = Duration(seconds: 2);
-const pollDelay = Duration(milliseconds: 500);
+const pollDelay = Duration(milliseconds: 800);
 const ecuWatchdogDelay = Duration(milliseconds: 250);
-const ecuTimeout = Duration(seconds: 5);
+const ecuTimeout = Duration(seconds: 10);
 
 // ---------- APPLICATION ----------
 void main() {
@@ -35,6 +41,9 @@ class Elm {
   Socket? _s;
   final _buf = StringBuffer();
   Completer<String>? _c;
+
+  // [MODIF] File d'attente : une seule commande à la fois sur le socket
+  Future<void> _last = Future.value();
 
   bool get ok => _s != null;
 
@@ -86,7 +95,19 @@ class Elm {
     );
   }
 
-  Future<String> send(String cmd, {int ms = 1500}) async {
+  // [MODIF] send() est sérialisé : plus de collision entre tick(),
+  // disconnect() et la commande de relâchement du ventilo.
+  Future<String> send(String cmd, {int ms = 1500}) {
+    final prev = _last;
+    final done = Completer<void>();
+    _last = done.future;
+
+    return prev
+        .then((_) => _send(cmd, ms))
+        .whenComplete(() => done.complete());
+  }
+
+  Future<String> _send(String cmd, int ms) async {
     final s = _s;
 
     if (s == null) {
@@ -100,15 +121,21 @@ class Elm {
 
     s.write('$cmd\r');
 
-    return c.future.timeout(
-      Duration(milliseconds: ms),
-      onTimeout: () {
-        if (identical(_c, c)) {
-          _c = null;
-        }
-        return 'TIMEOUT';
-      },
-    ).then((r) => r.replaceAll('>', '').trim());
+    try {
+      final r = await c.future.timeout(Duration(milliseconds: ms));
+      return r.replaceAll('>', '').trim();
+    } on TimeoutException {
+      if (identical(_c, c)) {
+        _c = null;
+      }
+
+      // [MODIF] Laisse arriver une réponse tardive puis vide le buffer
+      // pour qu'elle ne pollue pas la commande suivante.
+      await Future.delayed(const Duration(milliseconds: 250));
+      _buf.clear();
+
+      return 'TIMEOUT';
+    }
   }
 
   void close() {
@@ -149,13 +176,36 @@ List<int>? parse(String r) {
     }
   }
 
-  for (var i = 0; i < bytes.length - 1; i++) {
-    if (bytes[i] == 0x61 && bytes[i + 1] == 0xCF) {
-      return bytes.sublist(i + 2);
-    }
+  // [MODIF] L'en-tête 61 CF doit être au DEBUT de la réponse,
+  // plus de recherche n'importe où dans les données.
+  if (bytes.length >= 2 && bytes[0] == 0x61 && bytes[1] == 0xCF) {
+    return bytes.sublist(2);
   }
 
   return null;
+}
+
+// [MODIF] Vérifie qu'une réponse à la commande ventilo n'est pas une erreur
+bool cmdOk(String r) {
+  final u = r.toUpperCase().replaceAll(RegExp(r'\s+'), '');
+
+  if (u.isEmpty || u == 'TIMEOUT') return false;
+  if (u.startsWith('7F')) return false;
+
+  const bad = [
+    '?',
+    'NODATA',
+    'ERROR',
+    'UNABLE',
+    'STOPPED',
+    'BUFFERFULL',
+  ];
+
+  for (final b in bad) {
+    if (u.contains(b)) return false;
+  }
+
+  return true;
 }
 
 // ---------- CALCUL TEMPERATURE ----------
@@ -164,7 +214,11 @@ double temp(List<int> d, int i) {
 }
 
 // ---------- GESTION AUTOMATIQUE ----------
-int autoLevel(double t, int cur) {
+int autoLevel(
+  double t,
+  int cur,
+  List<double> thresholds,
+) {
   var target = 0;
 
   for (var i = 0; i < thresholds.length; i++) {
@@ -197,9 +251,6 @@ class Home extends StatefulWidget {
 class _HomeState extends State<Home> {
   final elm = Elm();
 
-  final host = TextEditingController(text: defaultHost);
-  final port = TextEditingController(text: defaultPort);
-
   Timer? loop;
   Timer? retryTimer;
   Timer? ecuWatchdog;
@@ -211,27 +262,55 @@ class _HomeState extends State<Home> {
   bool autoReconnect = true;
   bool shutdownTriggered = false;
 
+  bool ecuAlive = false;
+
+  // Sélection automatique effectuée une seule fois
+  bool startupCurveSelected = false;
+
   DateTime? lastValidEcuAt;
 
   int fails = 0;
+  int cmdFails = 0; // [MODIF] échecs consécutifs d'acquittement commande
   int level = 0;
   int manual = 0;
   int want = 0;
 
   String mode = 'auto';
+  String curve = 'normal';
 
   String status = 'Démarrage...';
   String raw = '';
 
-  List<double?> t = [null, null, null];
+  double? highestTemp;
+  double? intakeTemp;
 
   int? fan;
   double? volt;
 
-  // ---------- DEMARRAGE AUTOMATIQUE ----------
+  // ---------- HISTORIQUE ----------
+  final List<String> events = [];
+
+  void addEvent(String message) {
+    final now = DateTime.now();
+
+    final time =
+        '${now.hour.toString().padLeft(2, '0')}:'
+        '${now.minute.toString().padLeft(2, '0')}:'
+        '${now.second.toString().padLeft(2, '0')}';
+
+    events.insert(0, '$time  $message');
+
+    if (events.length > 40) {
+      events.removeLast();
+    }
+  }
+
+  // ---------- DEMARRAGE ----------
   @override
   void initState() {
     super.initState();
+
+    addEvent('Démarrage application');
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
@@ -240,10 +319,21 @@ class _HomeState extends State<Home> {
     });
   }
 
+  // ---------- RELACHEMENT DU VENTILO ----------
+  // [MODIF] Envoie la commande 0 en best-effort (jamais bloquant)
+  Future<void> releaseFan() async {
+    if (!elm.ok) return;
+
+    try {
+      await elm.send('${cmdPrefix}0', ms: 500);
+    } catch (_) {}
+  }
+
   // ---------- SURVEILLANCE ECU ----------
   void startEcuWatchdog() {
     // Ne jamais réinitialiser ce compteur
     // lors d'une simple reconnexion Wi-Fi.
+
     lastValidEcuAt ??= DateTime.now();
 
     ecuWatchdog?.cancel();
@@ -266,11 +356,14 @@ class _HomeState extends State<Home> {
     );
   }
 
-  // ---------- FERMETURE AUTOMATIQUE ANDROID ----------
+  // ---------- FERMETURE AUTOMATIQUE ----------
   Future<void> closeApplication() async {
     if (shutdownTriggered) return;
 
     shutdownTriggered = true;
+
+    addEvent('ECU absent depuis 10 secondes');
+    addEvent('Fermeture automatique application');
 
     autoReconnect = false;
 
@@ -278,14 +371,18 @@ class _HomeState extends State<Home> {
     loop?.cancel();
     ecuWatchdog?.cancel();
 
+    // [MODIF] Tente de rendre la main avant de couper la liaison
+    await releaseFan();
+
     connected = false;
+    ecuAlive = false;
     connecting = false;
     active = false;
     ticking = false;
     want = 0;
     level = 0;
 
-    status = 'ECU absent depuis 5 secondes - Fermeture...';
+    status = 'ECU absent depuis 10 secondes - Fermeture...';
 
     elm.close();
 
@@ -299,7 +396,6 @@ class _HomeState extends State<Home> {
       const Duration(milliseconds: 300),
     );
 
-    // Ferme l'activité Android.
     SystemNavigator.pop();
   }
 
@@ -322,8 +418,8 @@ class _HomeState extends State<Home> {
 
     try {
       await elm.connect(
-        host.text.trim(),
-        int.parse(port.text.trim()),
+        defaultHost,
+        int.parse(defaultPort),
       );
 
       final commands = [
@@ -346,6 +442,11 @@ class _HomeState extends State<Home> {
         if (r == 'TIMEOUT' || r.isEmpty) {
           throw 'Pas de réponse à $c';
         }
+
+        // [MODIF] Toutes les commandes AT (sauf ATZ) doivent répondre OK
+        if (c != 'ATZ' && !r.toUpperCase().contains('OK')) {
+          throw 'Réponse invalide à $c : $r';
+        }
       }
 
       if (!autoReconnect || !mounted || shutdownTriggered) {
@@ -361,12 +462,17 @@ class _HomeState extends State<Home> {
       }
 
       connected = true;
+      ecuAlive = false;
       fails = 0;
+      cmdFails = 0;
       level = 0;
+      want = 0;
       active = false;
-      status = 'Connecté - Mode Auto';
 
-      // Démarrage de la surveillance ECU.
+      status = 'ELM327 connecté - Recherche ECU';
+
+      addEvent('Connexion Wi-Fi ELM327 établie');
+
       startEcuWatchdog();
 
       loop?.cancel();
@@ -377,9 +483,14 @@ class _HomeState extends State<Home> {
 
     } catch (e) {
       elm.close();
+
       connected = false;
+      ecuAlive = false;
       active = false;
+
       status = 'Connexion impossible : $e';
+
+      addEvent('Échec connexion ELM327');
 
       if (autoReconnect && !shutdownTriggered) {
         scheduleReconnect();
@@ -420,8 +531,14 @@ class _HomeState extends State<Home> {
     loop?.cancel();
 
     connected = false;
+    ecuAlive = false;
     active = false;
     ticking = false;
+
+    addEvent('Coupure connexion Wi-Fi / ELM327');
+
+    // [MODIF] Si le socket répond encore, on rend la main au ventilo
+    await releaseFan();
 
     elm.close();
 
@@ -442,14 +559,18 @@ class _HomeState extends State<Home> {
     loop?.cancel();
     ecuWatchdog?.cancel();
 
-    if (elm.ok && active) {
-      try {
-        await elm.send('${cmdPrefix}0', ms: 600);
-      } catch (_) {}
+    // [MODIF] connected = false AVANT le relâchement : un tick() en cours
+    // ne pourra plus renvoyer de commande derrière.
+    connected = false;
+
+    if (active) {
+      await releaseFan();
     }
 
+    addEvent('Déconnexion volontaire');
+
     active = false;
-    connected = false;
+    ecuAlive = false;
     ticking = false;
     level = 0;
     want = 0;
@@ -476,13 +597,11 @@ class _HomeState extends State<Home> {
 
     ticking = true;
 
+    // [MODIF] try / catch / finally : ticking est toujours remis à false
     try {
       final r = await elm.send('21CF');
 
-      if (shutdownTriggered) {
-        ticking = false;
-        return;
-      }
+      if (shutdownTriggered || !connected) return;
 
       raw = r.replaceAll(RegExp(r'\s+'), ' ');
 
@@ -490,134 +609,212 @@ class _HomeState extends State<Home> {
       var dataValid = false;
 
       if (d != null && d.length >= 16) {
+        // Température entrée d'air batterie
+        final air = temp(d, 0);
+
+        // Trois sondes batterie
         final temps = [
           temp(d, 10),
           temp(d, 12),
           temp(d, 14),
         ];
 
-        if (temps.every(
-          (v) => v.isFinite && v >= -40 && v <= 120,
-        )) {
-          t = temps;
+        if (air.isFinite &&
+            air >= -40 &&
+            air <= 120 &&
+            temps.every(
+              (v) => v.isFinite && v >= -40 && v <= 120,
+            )) {
+
+          intakeTemp = air;
+
+          highestTemp = temps.reduce(
+            (a, b) => a > b ? a : b,
+          );
+
           fan = d[8];
           volt = 0.2 * d[2] - 25.6;
 
           fails = 0;
           dataValid = true;
-          status = 'OK';
+
+          status = 'Communication ECU OK';
 
           // Seule une réponse ECU valide
           // remet le compteur à zéro.
           lastValidEcuAt = DateTime.now();
+
+          if (!ecuAlive) {
+            ecuAlive = true;
+            addEvent('ECU connecté - Données valides reçues');
+          }
+
+          // ---------- COURBE AU DEMARRAGE ----------
+          if (!startupCurveSelected) {
+            if (air > 25.0) {
+              curve = 'power';
+
+              addEvent(
+                'Démarrage : air > 25°C - COURBE POWER',
+              );
+            } else {
+              curve = 'normal';
+
+              addEvent(
+                'Démarrage : air <= 25°C - COURBE NORMALE',
+              );
+            }
+
+            startupCurveSelected = true;
+            level = 0;
+          }
         }
       }
 
       if (!dataValid) {
         fails++;
 
-        if (fails >= 3) {
-          status = 'Pas de données valides';
+        if (fails >= maxFails) {
+          status = 'Pas de données ECU valides';
+
+          if (ecuAlive) {
+            ecuAlive = false;
+            addEvent('Perte de communication ECU');
+          }
+        } else {
+          status = 'Trame ratée ($fails/$maxFails) - vitesse maintenue';
         }
       }
 
-      final m = dataValid
-          ? t.whereType<double>().reduce(
-              (a, b) => a > b ? a : b,
-            )
-          : -999.0;
+      // [MODIF] Trame ratée mais tolérée : on garde want et level
+      final holding = !dataValid && fails < maxFails;
 
-      final valid = dataValid && fails < 3;
+      // [MODIF] Données définitivement perdues : on relâche
+      final lost = !dataValid && fails >= maxFails;
 
-      // ---------- MODE MANUEL ----------
-      if (mode == 'manuel') {
-        if (!valid) {
-          want = 0;
-        } else {
+      if (holding) {
+        // Rien à faire : want et level restent inchangés.
+      } else if (lost) {
+        want = 0;
+        level = 0;
+      } else {
+        final m = highestTemp!;
+
+        // ---------- MODE MANUEL ----------
+        if (mode == 'manuel') {
           want = (m >= 45.0 && manual < 6)
               ? 6
               : manual;
         }
-      }
 
-      // ---------- MODE AUTOMATIQUE ----------
-      else if (mode == 'auto') {
-        if (!valid) {
-          want = 0;
-          level = 0;
-        } else {
-          level = autoLevel(m, level);
+        // ---------- COURBES AUTOMATIQUES ----------
+        else {
+          final thresholds = curve == 'normal'
+              ? normalThresholds
+              : powerThresholds;
+
+          final speeds = curve == 'normal'
+              ? normalSpeeds
+              : powerSpeeds;
+
+          level = autoLevel(
+            m,
+            level,
+            thresholds,
+          );
 
           want = level == 0
               ? 0
-              : autoSpeeds[level - 1];
+              : speeds[level - 1];
         }
       }
 
-      // ---------- MODE ECU ----------
-      else {
-        want = 0;
-        level = 0;
-      }
+      // ---------- ENVOI COMMANDE ----------
+      if (shutdownTriggered || !connected) return;
 
-      if (mode != 'ecu' || active) {
-        await elm.send('$cmdPrefix$want', ms: 600);
+      final cr = await elm.send('$cmdPrefix$want', ms: 600);
 
-        if (shutdownTriggered) {
-          ticking = false;
-          return;
+      if (shutdownTriggered || !connected) return;
+
+      // [MODIF] Le pilotage n'est "actif" que si la commande est acquittée
+      if (cmdOk(cr)) {
+        cmdFails = 0;
+        active = true;
+      } else {
+        cmdFails++;
+
+        if (cmdFails >= maxFails && active) {
+          active = false;
+          addEvent('Commande ventilo non acquittée : $cr');
         }
-
-        active = mode != 'ecu';
       }
 
     } catch (e) {
       status = 'Erreur : $e';
 
       if (!elm.ok) {
-        ticking = false;
         await handleConnectionLost();
-        return;
       }
-    }
+    } finally {
+      ticking = false;
 
-    ticking = false;
-
-    if (mounted && !shutdownTriggered) {
-      setState(() {});
+      if (mounted && !shutdownTriggered) {
+        setState(() {});
+      }
     }
   }
 
   // ---------- COULEUR TEMPERATURE ----------
   Color tc(double v) {
-    return v < thresholds[0]
+    return v < 18
         ? Colors.greenAccent
-        : (v < thresholds.last
+        : (v < 38
             ? Colors.amber
             : Colors.redAccent);
   }
 
-  // ---------- AFFICHAGE SONDES ----------
-  Widget tile(String label, double? v) {
-    return Expanded(
-      child: Card(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 14),
-          child: Column(
-            children: [
-              Text(label),
-              Text(
-                v == null ? '--' : '${v.toStringAsFixed(1)}°',
-                style: TextStyle(
-                  fontSize: 30,
-                  fontWeight: FontWeight.w700,
-                  color: v == null ? null : tc(v),
-                ),
-              ),
-            ],
+  // [MODIF] Couleur du halo sans withOpacity (déprécié), compatible
+  // avec toutes les versions de Flutter.
+  static const Color glowColor = Color.fromRGBO(105, 240, 174, 0.7);
+
+  // ---------- LED CONNEXION ECU ----------
+  Widget ecuLed() {
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        Container(
+          width: 15,
+          height: 15,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: ecuAlive
+                ? Colors.greenAccent
+                : Colors.grey,
+            boxShadow: ecuAlive
+                ? [
+                    const BoxShadow(
+                      color: glowColor,
+                      blurRadius: 10,
+                      spreadRadius: 2,
+                    ),
+                  ]
+                : [],
           ),
         ),
-      ),
+        const SizedBox(width: 8),
+        Text(
+          ecuAlive
+              ? 'ECU CONNECTÉ'
+              : 'ECU NON CONNECTÉ',
+          style: TextStyle(
+            fontSize: 13,
+            fontWeight: FontWeight.bold,
+            color: ecuAlive
+                ? Colors.greenAccent
+                : Colors.grey,
+          ),
+        ),
+      ],
     );
   }
 
@@ -634,8 +831,8 @@ class _HomeState extends State<Home> {
             color: active ? Colors.greenAccent : Colors.grey,
             boxShadow: active
                 ? [
-                    BoxShadow(
-                      color: Colors.greenAccent.withOpacity(0.7),
+                    const BoxShadow(
+                      color: glowColor,
                       blurRadius: 10,
                       spreadRadius: 2,
                     ),
@@ -658,6 +855,150 @@ class _HomeState extends State<Home> {
     );
   }
 
+  // ---------- BOUTONS COURBES ----------
+  Widget curveButtons() {
+    return Row(
+      children: [
+        Expanded(
+          child: FilledButton(
+            onPressed: () {
+              setState(() {
+                curve = 'normal';
+                mode = 'auto';
+                level = 0;
+
+                addEvent('Sélection courbe NORMALE');
+              });
+            },
+            style: FilledButton.styleFrom(
+              backgroundColor:
+                  curve == 'normal' && mode == 'auto'
+                      ? Colors.green.shade800
+                      : Colors.grey.shade800,
+            ),
+            child: const Text('COURBE NORMALE'),
+          ),
+        ),
+
+        const SizedBox(width: 8),
+
+        Expanded(
+          child: FilledButton(
+            onPressed: () {
+              setState(() {
+                curve = 'power';
+                mode = 'auto';
+                level = 0;
+
+                addEvent('Sélection courbe POWER');
+              });
+            },
+            style: FilledButton.styleFrom(
+              backgroundColor:
+                  curve == 'power' && mode == 'auto'
+                      ? Colors.deepOrange.shade800
+                      : Colors.grey.shade800,
+            ),
+            child: const Text('COURBE POWER'),
+          ),
+        ),
+      ],
+    );
+  }
+
+  // ---------- MODE MANUEL ----------
+  Widget manualButton() {
+    return OutlinedButton(
+      onPressed: () {
+        setState(() {
+          if (mode == 'manuel') {
+            mode = 'auto';
+            level = 0;
+
+            addEvent('Retour régulation automatique');
+          } else {
+            mode = 'manuel';
+            level = 0;
+
+            addEvent('Passage en mode manuel');
+          }
+        });
+      },
+      child: Text(
+        mode == 'manuel'
+            ? 'REPRENDRE LA COURBE AUTOMATIQUE'
+            : 'PASSER EN MODE MANUEL',
+      ),
+    );
+  }
+
+  // ---------- HISTORIQUE ----------
+  Widget eventHistory() {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'FIL DE L’EAU - COMMUNICATION ECU',
+              style: TextStyle(
+                fontWeight: FontWeight.bold,
+                fontSize: 14,
+              ),
+            ),
+
+            const Divider(),
+
+            if (events.isEmpty)
+              const Text(
+                'Aucun événement enregistré',
+                style: TextStyle(color: Colors.grey),
+              ),
+
+            for (final event in events)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Icon(
+                      Icons.history,
+                      size: 15,
+                      color: Colors.blueGrey,
+                    ),
+
+                    const SizedBox(width: 7),
+
+                    Expanded(
+                      child: Text(
+                        event,
+                        style: const TextStyle(fontSize: 11),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+
+            const SizedBox(height: 8),
+
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton(
+                onPressed: () {
+                  setState(() {
+                    events.clear();
+                  });
+                },
+                child: const Text('Effacer l’historique'),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   // ---------- FERMETURE ----------
   @override
   void dispose() {
@@ -668,9 +1009,6 @@ class _HomeState extends State<Home> {
     ecuWatchdog?.cancel();
 
     elm.close();
-
-    host.dispose();
-    port.dispose();
 
     WakelockPlus.disable();
 
@@ -690,38 +1028,7 @@ class _HomeState extends State<Home> {
           padding: const EdgeInsets.all(12),
           children: [
 
-            // Adresse ELM327
-            Row(
-              children: [
-                Expanded(
-                  flex: 3,
-                  child: TextField(
-                    controller: host,
-                    enabled: !connected && !connecting,
-                    decoration: const InputDecoration(
-                      labelText: 'IP',
-                    ),
-                  ),
-                ),
-
-                const SizedBox(width: 8),
-
-                Expanded(
-                  child: TextField(
-                    controller: port,
-                    enabled: !connected && !connecting,
-                    keyboardType: TextInputType.number,
-                    decoration: const InputDecoration(
-                      labelText: 'Port',
-                    ),
-                  ),
-                ),
-              ],
-            ),
-
-            const SizedBox(height: 8),
-
-            // Connexion / Déconnexion
+            // CONNEXION
             FilledButton(
               onPressed: connecting
                   ? null
@@ -733,37 +1040,98 @@ class _HomeState extends State<Home> {
               ),
             ),
 
-            // Statut
+            // STATUT
             Padding(
-              padding: const EdgeInsets.all(6),
+              padding: const EdgeInsets.all(8),
               child: Text(
                 status,
                 textAlign: TextAlign.center,
               ),
             ),
 
-            // LED PILOTAGE
-            poolingLed(),
+            // LED ECU
+            ecuLed(),
 
             const SizedBox(height: 10),
 
-            // Températures
-            Row(
-              children: [
-                for (var i = 0; i < 3; i++)
-                  tile('Sonde ${i + 1}', t[i]),
-              ],
+            // LED PILOTAGE
+            poolingLed(),
+
+            const SizedBox(height: 16),
+
+            // TEMPERATURE MAXIMALE
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 20),
+                child: Column(
+                  children: [
+                    const Text(
+                      'TEMPÉRATURE MAXIMALE BATTERIE',
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+
+                    const SizedBox(height: 8),
+
+                    Text(
+                      highestTemp == null
+                          ? '-- °C'
+                          : '${highestTemp!.toStringAsFixed(1)} °C',
+                      style: TextStyle(
+                        fontSize: 48,
+                        fontWeight: FontWeight.bold,
+                        color: highestTemp == null
+                            ? null
+                            : tc(highestTemp!),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             ),
 
-            const SizedBox(height: 4),
+            // TEMPERATURE AIR ENTRANT
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(14),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    const Expanded(
+                      child: Text(
+                        'Air entrant batterie',
+                        style: TextStyle(fontSize: 15),
+                      ),
+                    ),
 
-            // Informations batterie
+                    Text(
+                      intakeTemp == null
+                          ? '-- °C'
+                          : '${intakeTemp!.toStringAsFixed(1)} °C',
+                      style: TextStyle(
+                        fontSize: 24,
+                        fontWeight: FontWeight.bold,
+                        color: intakeTemp == null
+                            ? null
+                            : tc(intakeTemp!),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+
+            const SizedBox(height: 8),
+
+            // INFORMATIONS
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceAround,
               children: [
                 Text(
                   'Ventilo : ${fan ?? '-'}/6',
-                  style: const TextStyle(fontSize: 18),
+                  style: const TextStyle(fontSize: 16),
                 ),
 
                 Text(
@@ -774,85 +1142,128 @@ class _HomeState extends State<Home> {
               ],
             ),
 
-            const SizedBox(height: 14),
+            const SizedBox(height: 18),
 
-            // Modes
-            SegmentedButton<String>(
-              segments: const [
-                ButtonSegment(
-                  value: 'ecu',
-                  label: Text('ECU'),
-                ),
-                ButtonSegment(
-                  value: 'auto',
-                  label: Text('Auto'),
-                ),
-                ButtonSegment(
-                  value: 'manuel',
-                  label: Text('Manuel'),
-                ),
-              ],
-
-              selected: {mode},
-
-              onSelectionChanged: (s) {
-                setState(() {
-                  mode = s.first;
-                  level = 0;
-                });
-              },
-            ),
-
-            const SizedBox(height: 14),
-
-            // Vitesses manuelles
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                for (var i = 0; i <= 6; i++)
-                  SizedBox(
-                    width: 80,
-                    height: 56,
-                    child: (mode == 'manuel' && manual == i)
-                        ? FilledButton(
-                            onPressed: () {
-                              setState(() => manual = i);
-                            },
-                            child: Text(i == 0 ? '0 ECU' : '$i'),
-                          )
-                        : OutlinedButton(
-                            onPressed: mode == 'manuel'
-                                ? () {
-                                    setState(() => manual = i);
-                                  }
-                                : null,
-                            child: Text(i == 0 ? '0 ECU' : '$i'),
-                          ),
-                  ),
-              ],
-            ),
-
-            const SizedBox(height: 14),
-
-            // Explication
-            Text(
-              'Auto : vitesse 3 dès 18 °C, '
-              'vitesse 4 dès 23 °C, '
-              'vitesse 5 dès 32 °C, '
-              'vitesse 6 dès 38 °C. '
-              'Descente avec hystérésis de ${hyst.toInt()} °C. '
-              'Fermeture automatique si absence ECU pendant 5 secondes.',
-              style: const TextStyle(fontSize: 12),
+            // COURBES AUTOMATIQUES
+            const Text(
+              'RÉGULATION AUTOMATIQUE',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontWeight: FontWeight.bold,
+              ),
             ),
 
             const SizedBox(height: 8),
 
-            // Réponse ELM brute
+            curveButtons(),
+
+            const SizedBox(height: 8),
+
+            // MODE MANUEL
+            manualButton(),
+
+            const SizedBox(height: 12),
+
+            // VITESSES MANUELLES
+            if (mode == 'manuel') ...[
+              const Text(
+                'VITESSE VENTILATEUR MANUELLE',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontWeight: FontWeight.bold),
+              ),
+
+              const SizedBox(height: 8),
+
+              Wrap(
+                alignment: WrapAlignment.center,
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (var i = 0; i <= 6; i++)
+                    SizedBox(
+                      width: 80,
+                      height: 56,
+                      child: manual == i
+                          ? FilledButton(
+                              onPressed: () {
+                                setState(() {
+                                  manual = i;
+                                });
+                              },
+                              child: Text('$i'),
+                            )
+                          : OutlinedButton(
+                              onPressed: () {
+                                setState(() {
+                                  manual = i;
+                                });
+                              },
+                              child: Text('$i'),
+                            ),
+                    ),
+                ],
+              ),
+
+              const SizedBox(height: 12),
+            ],
+
+            // EXPLICATION DES COURBES
+            const Divider(),
+
+            const Text(
+              'COURBE NORMALE\n'
+              'Vitesse 3 dès 18°C\n'
+              'Vitesse 4 dès 23°C\n'
+              'Vitesse 5 dès 32°C\n'
+              'Vitesse 6 dès 38°C',
+              style: TextStyle(fontSize: 12),
+            ),
+
+            const SizedBox(height: 8),
+
+            const Text(
+              'COURBE POWER\n'
+              'Vitesse 5 dès 25°C\n'
+              'Vitesse 6 dès 30°C',
+              style: TextStyle(fontSize: 12),
+            ),
+
+            const SizedBox(height: 8),
+
+            const Text(
+              'Hystérésis : 2°C\n'
+              'Polling : 800 ms\n'
+              'Tolérance : 3 trames ratées consécutives '
+              '(vitesse maintenue), puis ventilo relâché (0).\n'
+              'Fermeture automatique après 10 secondes '
+              'sans réponse ECU valide.\n'
+              'Sélection initiale : air entrant > 25°C = Power, '
+              'sinon Normal.',
+              style: TextStyle(fontSize: 12),
+            ),
+
+            const SizedBox(height: 12),
+
+            // REPONSE BRUTE
+            const Divider(),
+
+            const Text(
+              'RÉPONSE ELM BRUTE',
+              style: TextStyle(
+                fontWeight: FontWeight.bold,
+                fontSize: 12,
+              ),
+            ),
+
             Text(
-              'Réponse brute : $raw',
+              raw.isEmpty ? '--' : raw,
               style: const TextStyle(fontSize: 10),
             ),
+
+            const SizedBox(height: 12),
+
+            // FIL DE L'EAU - TOUT EN BAS
+            eventHistory(),
           ],
         ),
       ),
