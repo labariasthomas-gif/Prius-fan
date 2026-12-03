@@ -20,13 +20,6 @@ const hyst = 2.0;
 // avant de considérer les données perdues (le ventilo garde sa vitesse).
 const maxFails = 3;
 
-// Lecture des blocs HV (21D0) tous les N cycles de polling.
-// 2 = environ toutes les 1,6 s. Mets 1 pour chaque cycle.
-const cellEvery = 2;
-
-// Au-delà de ce délai sans lecture valide, l'affichage repasse à "--"
-const cellStale = Duration(seconds: 10);
-
 const defaultHost = '192.168.0.10';
 const defaultPort = '35000';
 
@@ -221,11 +214,6 @@ double temp(List<int> d, int i) {
   return (d[i] * 256 + d[i + 1]) / 100 - 327.68;
 }
 
-// Même formule pour les tensions de blocs
-double volt16(List<int> d, int i) {
-  return (d[i] * 256 + d[i + 1]) / 100 - 327.68;
-}
-
 // ---------- GESTION AUTOMATIQUE ----------
 int autoLevel(
   double t,
@@ -301,14 +289,6 @@ class _HomeState extends State<Home> {
 
   // Tension batterie auxiliaire 12 V
   double? auxVolt;
-
-  // Blocs batterie HV (lecture 21D0)
-  int tickCount = 0;
-  double? cellMinV;
-  double? cellMaxV;
-  int? cellMinNo;
-  int? cellMaxNo;
-  DateTime? cellsAt;
 
   // Affichage du descriptif de régulation (masqué par défaut)
   bool showHelp = false;
@@ -495,10 +475,6 @@ class _HomeState extends State<Home> {
       want = 0;
       active = false;
 
-      // Remise à zéro de la lecture des blocs
-      tickCount = 0;
-      cellsAt = null;
-
       status = 'ELM327 connecté - Recherche ECU';
 
       addEvent('Connexion Wi-Fi ELM327 établie');
@@ -614,44 +590,6 @@ class _HomeState extends State<Home> {
     status = 'Déconnecté';
 
     if (mounted) setState(() {});
-  }
-
-  // ---------- LECTURE DES BLOCS HV (21D0) ----------
-  // N'influence JAMAIS le pilotage du ventilo ni le watchdog ECU :
-  // un échec ici est simplement ignoré (l'affichage passe à "--"
-  // après cellStale).
-  Future<void> readCells() async {
-    try {
-      final r = await elm.send('21D0', ms: 1200);
-
-      if (shutdownTriggered || !connected) return;
-
-      final d = parse(r, 0xD0);
-
-      if (d == null || d.length < 15) return;
-
-      final vMin = volt16(d, 9); // J,K : tension la plus basse
-      final noMin = d[11]; // L : n° du bloc le plus bas
-      final vMax = volt16(d, 12); // M,N : tension la plus haute
-      final noMax = d[14]; // O : n° du bloc le plus haut
-
-      // Contrôle de vraisemblance (un bloc NiMH est autour de 6-9 V)
-      if (!vMin.isFinite ||
-          !vMax.isFinite ||
-          vMin <= 0 ||
-          vMax > 20 ||
-          vMax < vMin) {
-        return;
-      }
-
-      cellMinV = vMin;
-      cellMaxV = vMax;
-      cellMinNo = noMin;
-      cellMaxNo = noMax;
-      cellsAt = DateTime.now();
-    } catch (_) {
-      // ignoré volontairement
-    }
   }
 
   // ---------- LECTURE ET PILOTAGE ----------
@@ -817,14 +755,6 @@ class _HomeState extends State<Home> {
           active = false;
           addEvent('Commande ventilo non acquittée : $cr');
         }
-      }
-
-      // Lecture des blocs HV APRES la commande ventilo,
-      // pour ne jamais retarder le pilotage. Uniquement si l'ECU répond.
-      tickCount++;
-
-      if (dataValid && tickCount % cellEvery == 0) {
-        await readCells();
       }
 
     } catch (e) {
@@ -1027,90 +957,6 @@ class _HomeState extends State<Home> {
     );
   }
 
-  // ---------- BLOCS BATTERIE HV ----------
-  Widget cellRow(String label, String value, {Color? color}) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 4),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          Expanded(
-            child: Text(
-              label,
-              style: const TextStyle(fontSize: 14),
-            ),
-          ),
-          Text(
-            value,
-            style: TextStyle(
-              fontSize: 16,
-              fontWeight: FontWeight.bold,
-              color: color,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget cellsCard() {
-    final at = cellsAt;
-
-    final fresh = at != null &&
-        DateTime.now().difference(at) < cellStale &&
-        cellMinV != null &&
-        cellMaxV != null &&
-        cellMinNo != null &&
-        cellMaxNo != null;
-
-    final delta = fresh ? cellMaxV! - cellMinV! : null;
-
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Center(
-              child: Text(
-                'BLOCS BATTERIE HV',
-                style: TextStyle(
-                  fontSize: 14,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-            ),
-
-            const Divider(),
-
-            cellRow(
-              'Écart max entre blocs',
-              delta == null
-                  ? '-- V'
-                  : '${delta.toStringAsFixed(2)} V',
-            ),
-
-            cellRow(
-              'Tension la plus haute',
-              fresh
-                  ? 'Bloc $cellMaxNo : ${cellMaxV!.toStringAsFixed(2)} V'
-                  : '-- V',
-              color: Colors.orangeAccent,
-            ),
-
-            cellRow(
-              'Tension la plus basse',
-              fresh
-                  ? 'Bloc $cellMinNo : ${cellMinV!.toStringAsFixed(2)} V'
-                  : '-- V',
-              color: Colors.lightBlueAccent,
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
   // ---------- DESCRIPTIF REDUCTIBLE ----------
   Widget helpToggle() {
     return OutlinedButton.icon(
@@ -1160,8 +1006,6 @@ class _HomeState extends State<Home> {
         Text(
           'Hystérésis : 2°C\n'
           'Polling : 800 ms\n'
-          'Blocs HV (21D0) : lecture toutes les 2 boucles, '
-          'sans effet sur le pilotage.\n'
           'Tolérance : 3 trames ratées consécutives '
           '(vitesse maintenue), puis ventilo relâché (0).\n'
           'Fermeture automatique après 10 secondes '
@@ -1451,12 +1295,9 @@ class _HomeState extends State<Home> {
               const SizedBox(height: 12),
             ],
 
-            // BLOCS BATTERIE HV (à la place du descriptif)
+            // DESCRIPTIF REDUCTIBLE
             const Divider(),
 
-            cellsCard(),
-
-            // DESCRIPTIF REDUCTIBLE
             helpToggle(),
 
             if (showHelp) helpContent(),
