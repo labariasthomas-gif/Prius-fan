@@ -6,8 +6,10 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 
 // ---------- REGLAGES ----------
 const cmdPrefix = '3081000';
-const thresholds = [33.0, 45.0];
-const autoSpeeds = [5, 6];
+
+const thresholds = [18.0, 23.0, 32.0, 38.0];
+const autoSpeeds = [3, 4, 5, 6];
+
 const hyst = 3.0;
 
 const defaultHost = '192.168.0.10';
@@ -288,6 +290,7 @@ class _HomeState extends State<Home> {
       connected = true;
       fails = 0;
       level = 0;
+      active = false;
       status = 'Connecté - Mode Auto';
 
       loop?.cancel();
@@ -299,6 +302,7 @@ class _HomeState extends State<Home> {
     } catch (e) {
       elm.close();
       connected = false;
+      active = false;
       status = 'Connexion impossible : $e';
 
       if (autoReconnect) {
@@ -435,7 +439,7 @@ class _HomeState extends State<Home> {
           want = 0;
         } else {
           // Sécurité : vitesse maximale à partir de 45 °C
-          want = (m >= thresholds.last && manual < 6)
+          want = (m >= 45.0 && manual < 6)
               ? 6
               : manual;
         }
@@ -487,7 +491,7 @@ class _HomeState extends State<Home> {
   Color tc(double v) {
     return v < thresholds[0]
         ? Colors.greenAccent
-        : (v < thresholds[1]
+        : (v < thresholds.last
             ? Colors.amber
             : Colors.redAccent);
   }
@@ -513,6 +517,43 @@ class _HomeState extends State<Home> {
           ),
         ),
       ),
+    );
+  }
+
+  // ---------- LED PILOTAGE APPLICATION ----------
+  Widget poolingLed() {
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        Container(
+          width: 14,
+          height: 14,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: active ? Colors.greenAccent : Colors.grey,
+            boxShadow: active
+                ? [
+                    BoxShadow(
+                      color: Colors.greenAccent.withOpacity(0.7),
+                      blurRadius: 10,
+                      spreadRadius: 2,
+                    ),
+                  ]
+                : [],
+          ),
+        ),
+        const SizedBox(width: 8),
+        Text(
+          active
+              ? 'PILOTAGE APPLICATION ACTIF'
+              : 'PILOTAGE APPLICATION INACTIF',
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: FontWeight.bold,
+            color: active ? Colors.greenAccent : Colors.grey,
+          ),
+        ),
+      ],
     );
   }
 
@@ -590,6 +631,7 @@ class _HomeState extends State<Home> {
               ),
             ),
 
+            // Statut
             Padding(
               padding: const EdgeInsets.all(6),
               child: Text(
@@ -597,6 +639,11 @@ class _HomeState extends State<Home> {
                 textAlign: TextAlign.center,
               ),
             ),
+
+            // LED PILOTAGE
+            poolingLed(),
+
+            const SizedBox(height: 10),
 
             // Températures
             Row(
@@ -688,10 +735,10 @@ class _HomeState extends State<Home> {
 
             // Explication
             Text(
-              'Auto : vitesse ${autoSpeeds[0]} dès '
-              '${thresholds[0].toInt()} °C, '
-              'vitesse ${autoSpeeds[1]} dès '
-              '${thresholds[1].toInt()} °C. '
+              'Auto : vitesse 3 dès 18 °C, '
+              'vitesse 4 dès 23 °C, '
+              'vitesse 5 dès 32 °C, '
+              'vitesse 6 dès 38 °C. '
               'Descente avec hystérésis de ${hyst.toInt()} °C. '
               'Garde l’application ouverte à l’écran.',
               style: const TextStyle(fontSize: 12),
