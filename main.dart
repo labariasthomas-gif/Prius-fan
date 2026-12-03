@@ -20,11 +20,11 @@ const hyst = 2.0;
 // avant de considérer les données perdues (le ventilo garde sa vitesse).
 const maxFails = 3;
 
-// [MODIF 4] Lecture des blocs HV (21D0) tous les N cycles de polling.
+// Lecture des blocs HV (21D0) tous les N cycles de polling.
 // 2 = environ toutes les 1,6 s. Mets 1 pour chaque cycle.
 const cellEvery = 2;
 
-// [MODIF 4] Au-delà de ce délai sans lecture valide, l'affichage repasse à "--"
+// Au-delà de ce délai sans lecture valide, l'affichage repasse à "--"
 const cellStale = Duration(seconds: 10);
 
 const defaultHost = '192.168.0.10';
@@ -155,7 +155,7 @@ class Elm {
 }
 
 // ---------- DECRYPTAGE DES DONNEES ----------
-// [MODIF 4] parse() accepte maintenant le PID attendu (0xCF, 0xD0...)
+// parse() accepte le PID attendu (0xCF, 0xD0...)
 List<int>? parse(String r, int pid) {
   final bytes = <int>[];
 
@@ -221,7 +221,7 @@ double temp(List<int> d, int i) {
   return (d[i] * 256 + d[i + 1]) / 100 - 327.68;
 }
 
-// [MODIF 4] Même formule pour les tensions de blocs
+// Même formule pour les tensions de blocs
 double volt16(List<int> d, int i) {
   return (d[i] * 256 + d[i + 1]) / 100 - 327.68;
 }
@@ -302,7 +302,7 @@ class _HomeState extends State<Home> {
   // Tension batterie auxiliaire 12 V
   double? auxVolt;
 
-  // [MODIF 4] Blocs batterie HV (lecture 21D0)
+  // Blocs batterie HV (lecture 21D0)
   int tickCount = 0;
   double? cellMinV;
   double? cellMaxV;
@@ -310,7 +310,7 @@ class _HomeState extends State<Home> {
   int? cellMaxNo;
   DateTime? cellsAt;
 
-  // [MODIF 4] Affichage du descriptif de régulation (masqué par défaut)
+  // Affichage du descriptif de régulation (masqué par défaut)
   bool showHelp = false;
 
   // ---------- HISTORIQUE ----------
@@ -495,7 +495,7 @@ class _HomeState extends State<Home> {
       want = 0;
       active = false;
 
-      // [MODIF 4] Remise à zéro de la lecture des blocs
+      // Remise à zéro de la lecture des blocs
       tickCount = 0;
       cellsAt = null;
 
@@ -616,7 +616,7 @@ class _HomeState extends State<Home> {
     if (mounted) setState(() {});
   }
 
-  // ---------- [MODIF 4] LECTURE DES BLOCS HV (21D0) ----------
+  // ---------- LECTURE DES BLOCS HV (21D0) ----------
   // N'influence JAMAIS le pilotage du ventilo ni le watchdog ECU :
   // un échec ici est simplement ignoré (l'affichage passe à "--"
   // après cellStale).
@@ -630,10 +630,10 @@ class _HomeState extends State<Home> {
 
       if (d == null || d.length < 15) return;
 
-      final vMin = volt16(d, 9);   // J,K : tension la plus basse
-      final noMin = d[11];         // L   : n° du bloc le plus bas
-      final vMax = volt16(d, 12);  // M,N : tension la plus haute
-      final noMax = d[14];         // O   : n° du bloc le plus haut
+      final vMin = volt16(d, 9); // J,K : tension la plus basse
+      final noMin = d[11]; // L : n° du bloc le plus bas
+      final vMax = volt16(d, 12); // M,N : tension la plus haute
+      final noMax = d[14]; // O : n° du bloc le plus haut
 
       // Contrôle de vraisemblance (un bloc NiMH est autour de 6-9 V)
       if (!vMin.isFinite ||
@@ -792,3 +792,700 @@ class _HomeState extends State<Home> {
             level,
             thresholds,
           );
+
+          want = level == 0
+              ? 0
+              : speeds[level - 1];
+        }
+      }
+
+      // ---------- ENVOI COMMANDE ----------
+      if (shutdownTriggered || !connected) return;
+
+      final cr = await elm.send('$cmdPrefix$want', ms: 600);
+
+      if (shutdownTriggered || !connected) return;
+
+      // Le pilotage n'est "actif" que si la commande est acquittée
+      if (cmdOk(cr)) {
+        cmdFails = 0;
+        active = true;
+      } else {
+        cmdFails++;
+
+        if (cmdFails >= maxFails && active) {
+          active = false;
+          addEvent('Commande ventilo non acquittée : $cr');
+        }
+      }
+
+      // Lecture des blocs HV APRES la commande ventilo,
+      // pour ne jamais retarder le pilotage. Uniquement si l'ECU répond.
+      tickCount++;
+
+      if (dataValid && tickCount % cellEvery == 0) {
+        await readCells();
+      }
+
+    } catch (e) {
+      status = 'Erreur : $e';
+
+      if (!elm.ok) {
+        await handleConnectionLost();
+      }
+    } finally {
+      ticking = false;
+
+      if (mounted && !shutdownTriggered) {
+        setState(() {});
+      }
+    }
+  }
+
+  // ---------- COULEUR TEMPERATURE ----------
+  Color tc(double v) {
+    return v < 18
+        ? Colors.greenAccent
+        : (v < 38
+            ? Colors.amber
+            : Colors.redAccent);
+  }
+
+  // Couleur du halo des LED
+  static const Color glowColor = Color.fromRGBO(105, 240, 174, 0.7);
+
+  // ---------- LED CONNEXION ECU ----------
+  Widget ecuLed() {
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        Container(
+          width: 15,
+          height: 15,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: ecuAlive
+                ? Colors.greenAccent
+                : Colors.grey,
+            boxShadow: ecuAlive
+                ? [
+                    const BoxShadow(
+                      color: glowColor,
+                      blurRadius: 10,
+                      spreadRadius: 2,
+                    ),
+                  ]
+                : [],
+          ),
+        ),
+        const SizedBox(width: 8),
+        Text(
+          ecuAlive
+              ? 'ECU CONNECTÉ'
+              : 'ECU NON CONNECTÉ',
+          style: TextStyle(
+            fontSize: 13,
+            fontWeight: FontWeight.bold,
+            color: ecuAlive
+                ? Colors.greenAccent
+                : Colors.grey,
+          ),
+        ),
+      ],
+    );
+  }
+
+  // ---------- LED PILOTAGE APPLICATION ----------
+  Widget poolingLed() {
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        Container(
+          width: 14,
+          height: 14,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: active ? Colors.greenAccent : Colors.grey,
+            boxShadow: active
+                ? [
+                    const BoxShadow(
+                      color: glowColor,
+                      blurRadius: 10,
+                      spreadRadius: 2,
+                    ),
+                  ]
+                : [],
+          ),
+        ),
+        const SizedBox(width: 8),
+        Text(
+          active
+              ? 'PILOTAGE APPLICATION ACTIF'
+              : 'PILOTAGE APPLICATION INACTIF',
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: FontWeight.bold,
+            color: active ? Colors.greenAccent : Colors.grey,
+          ),
+        ),
+      ],
+    );
+  }
+
+  // ---------- BOUTONS COURBES ----------
+  // Texte forcé sur une seule ligne : FittedBox réduit la
+  // taille du texte si besoin pour qu'il rentre dans le bouton.
+  Widget curveButtons() {
+    return Row(
+      children: [
+        Expanded(
+          child: FilledButton(
+            onPressed: () {
+              setState(() {
+                curve = 'normal';
+                mode = 'auto';
+                level = 0;
+
+                addEvent('Sélection courbe NORMALE');
+              });
+            },
+            style: FilledButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 6),
+              backgroundColor:
+                  curve == 'normal' && mode == 'auto'
+                      ? Colors.green.shade800
+                      : Colors.grey.shade800,
+            ),
+            child: const FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                'COURBE NORMALE',
+                maxLines: 1,
+                softWrap: false,
+              ),
+            ),
+          ),
+        ),
+
+        const SizedBox(width: 8),
+
+        Expanded(
+          child: FilledButton(
+            onPressed: () {
+              setState(() {
+                curve = 'power';
+                mode = 'auto';
+                level = 0;
+
+                addEvent('Sélection courbe POWER');
+              });
+            },
+            style: FilledButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 6),
+              backgroundColor:
+                  curve == 'power' && mode == 'auto'
+                      ? Colors.deepOrange.shade800
+                      : Colors.grey.shade800,
+            ),
+            child: const FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                'COURBE POWER',
+                maxLines: 1,
+                softWrap: false,
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  // ---------- MODE MANUEL ----------
+  Widget manualButton() {
+    return OutlinedButton(
+      onPressed: () {
+        setState(() {
+          if (mode == 'manuel') {
+            mode = 'auto';
+            level = 0;
+
+            addEvent('Retour régulation automatique');
+          } else {
+            mode = 'manuel';
+            level = 0;
+
+            addEvent('Passage en mode manuel');
+          }
+        });
+      },
+      child: Text(
+        mode == 'manuel'
+            ? 'REPRENDRE LA COURBE AUTOMATIQUE'
+            : 'PASSER EN MODE MANUEL',
+      ),
+    );
+  }
+
+  // ---------- BLOCS BATTERIE HV ----------
+  Widget cellRow(String label, String value, {Color? color}) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          Expanded(
+            child: Text(
+              label,
+              style: const TextStyle(fontSize: 14),
+            ),
+          ),
+          Text(
+            value,
+            style: TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.bold,
+              color: color,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget cellsCard() {
+    final at = cellsAt;
+
+    final fresh = at != null &&
+        DateTime.now().difference(at) < cellStale &&
+        cellMinV != null &&
+        cellMaxV != null &&
+        cellMinNo != null &&
+        cellMaxNo != null;
+
+    final delta = fresh ? cellMaxV! - cellMinV! : null;
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Center(
+              child: Text(
+                'BLOCS BATTERIE HV',
+                style: TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ),
+
+            const Divider(),
+
+            cellRow(
+              'Écart max entre blocs',
+              delta == null
+                  ? '-- V'
+                  : '${delta.toStringAsFixed(2)} V',
+            ),
+
+            cellRow(
+              'Tension la plus haute',
+              fresh
+                  ? 'Bloc $cellMaxNo : ${cellMaxV!.toStringAsFixed(2)} V'
+                  : '-- V',
+              color: Colors.orangeAccent,
+            ),
+
+            cellRow(
+              'Tension la plus basse',
+              fresh
+                  ? 'Bloc $cellMinNo : ${cellMinV!.toStringAsFixed(2)} V'
+                  : '-- V',
+              color: Colors.lightBlueAccent,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // ---------- DESCRIPTIF REDUCTIBLE ----------
+  Widget helpToggle() {
+    return OutlinedButton.icon(
+      onPressed: () {
+        setState(() {
+          showHelp = !showHelp;
+        });
+      },
+      icon: Icon(
+        showHelp ? Icons.expand_less : Icons.expand_more,
+      ),
+      label: Text(
+        showHelp
+            ? 'MASQUER LE DESCRIPTIF'
+            : 'AFFICHER LE DESCRIPTIF',
+      ),
+    );
+  }
+
+  Widget helpContent() {
+    return const Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SizedBox(height: 8),
+
+        Text(
+          'COURBE NORMALE\n'
+          'Vitesse 3 dès 18°C\n'
+          'Vitesse 4 dès 23°C\n'
+          'Vitesse 5 dès 32°C\n'
+          'Vitesse 6 dès 38°C',
+          style: TextStyle(fontSize: 12),
+        ),
+
+        SizedBox(height: 8),
+
+        Text(
+          'COURBE POWER\n'
+          'Vitesse 4 dès 18°C\n'
+          'Vitesse 5 dès 23°C\n'
+          'Vitesse 6 dès 30°C',
+          style: TextStyle(fontSize: 12),
+        ),
+
+        SizedBox(height: 8),
+
+        Text(
+          'Hystérésis : 2°C\n'
+          'Polling : 800 ms\n'
+          'Blocs HV (21D0) : lecture toutes les 2 boucles, '
+          'sans effet sur le pilotage.\n'
+          'Tolérance : 3 trames ratées consécutives '
+          '(vitesse maintenue), puis ventilo relâché (0).\n'
+          'Fermeture automatique après 10 secondes '
+          'sans réponse ECU valide.\n'
+          'Sélection initiale : air entrant > 25°C = Power, '
+          'sinon Normal.',
+          style: TextStyle(fontSize: 12),
+        ),
+      ],
+    );
+  }
+
+  // ---------- HISTORIQUE ----------
+  Widget eventHistory() {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'FIL DE L’EAU - COMMUNICATION ECU',
+              style: TextStyle(
+                fontWeight: FontWeight.bold,
+                fontSize: 14,
+              ),
+            ),
+
+            const Divider(),
+
+            if (events.isEmpty)
+              const Text(
+                'Aucun événement enregistré',
+                style: TextStyle(color: Colors.grey),
+              ),
+
+            for (final event in events)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Icon(
+                      Icons.history,
+                      size: 15,
+                      color: Colors.blueGrey,
+                    ),
+
+                    const SizedBox(width: 7),
+
+                    Expanded(
+                      child: Text(
+                        event,
+                        style: const TextStyle(fontSize: 11),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+
+            const SizedBox(height: 8),
+
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton(
+                onPressed: () {
+                  setState(() {
+                    events.clear();
+                  });
+                },
+                child: const Text('Effacer l’historique'),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // ---------- FERMETURE ----------
+  @override
+  void dispose() {
+    autoReconnect = false;
+
+    retryTimer?.cancel();
+    loop?.cancel();
+    ecuWatchdog?.cancel();
+
+    elm.close();
+
+    WakelockPlus.disable();
+
+    super.dispose();
+  }
+
+  // ---------- INTERFACE ----------
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Gestion ventilos by Toto'),
+      ),
+
+      body: SafeArea(
+        child: ListView(
+          padding: const EdgeInsets.all(12),
+          children: [
+
+            // CONNEXION
+            FilledButton(
+              onPressed: connecting
+                  ? null
+                  : (connected ? disconnect : () => connect()),
+              child: Text(
+                connecting
+                    ? 'Connexion...'
+                    : (connected ? 'Déconnecter' : 'Connecter'),
+              ),
+            ),
+
+            // STATUT
+            Padding(
+              padding: const EdgeInsets.all(8),
+              child: Text(
+                status,
+                textAlign: TextAlign.center,
+              ),
+            ),
+
+            // LED ECU
+            ecuLed(),
+
+            const SizedBox(height: 10),
+
+            // LED PILOTAGE
+            poolingLed(),
+
+            const SizedBox(height: 16),
+
+            // TEMPERATURE MAXIMALE
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 20),
+                child: Column(
+                  children: [
+                    const Text(
+                      'TEMPÉRATURE MAXIMALE BATTERIE',
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+
+                    const SizedBox(height: 8),
+
+                    Text(
+                      highestTemp == null
+                          ? '-- °C'
+                          : '${highestTemp!.toStringAsFixed(1)} °C',
+                      style: TextStyle(
+                        fontSize: 48,
+                        fontWeight: FontWeight.bold,
+                        color: highestTemp == null
+                            ? null
+                            : tc(highestTemp!),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+
+            // TEMPERATURE AIR ENTRANT
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(14),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    const Expanded(
+                      child: Text(
+                        'Air entrant batterie',
+                        style: TextStyle(fontSize: 15),
+                      ),
+                    ),
+
+                    Text(
+                      intakeTemp == null
+                          ? '-- °C'
+                          : '${intakeTemp!.toStringAsFixed(1)} °C',
+                      style: TextStyle(
+                        fontSize: 24,
+                        fontWeight: FontWeight.bold,
+                        color: intakeTemp == null
+                            ? null
+                            : tc(intakeTemp!),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+
+            const SizedBox(height: 8),
+
+            // INFORMATIONS
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceAround,
+              children: [
+                Text(
+                  'Ventilo : ${fan ?? '-'}/6',
+                  style: const TextStyle(fontSize: 16),
+                ),
+
+                // Tension batterie auxiliaire 12 V
+                Text(
+                  'Batt. 12V : '
+                  '${auxVolt == null ? '-' : auxVolt!.toStringAsFixed(1)} V',
+                ),
+
+                Text('Commande : $want'),
+              ],
+            ),
+
+            const SizedBox(height: 18),
+
+            // COURBES AUTOMATIQUES
+            const Text(
+              'RÉGULATION AUTOMATIQUE',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+
+            const SizedBox(height: 8),
+
+            curveButtons(),
+
+            const SizedBox(height: 8),
+
+            // MODE MANUEL
+            manualButton(),
+
+            const SizedBox(height: 12),
+
+            // VITESSES MANUELLES
+            if (mode == 'manuel') ...[
+              const Text(
+                'VITESSE VENTILATEUR MANUELLE',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontWeight: FontWeight.bold),
+              ),
+
+              const SizedBox(height: 8),
+
+              Wrap(
+                alignment: WrapAlignment.center,
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (var i = 0; i <= 6; i++)
+                    SizedBox(
+                      width: 80,
+                      height: 56,
+                      child: manual == i
+                          ? FilledButton(
+                              onPressed: () {
+                                setState(() {
+                                  manual = i;
+                                });
+                              },
+                              child: Text('$i'),
+                            )
+                          : OutlinedButton(
+                              onPressed: () {
+                                setState(() {
+                                  manual = i;
+                                });
+                              },
+                              child: Text('$i'),
+                            ),
+                    ),
+                ],
+              ),
+
+              const SizedBox(height: 12),
+            ],
+
+            // BLOCS BATTERIE HV (à la place du descriptif)
+            const Divider(),
+
+            cellsCard(),
+
+            // DESCRIPTIF REDUCTIBLE
+            helpToggle(),
+
+            if (showHelp) helpContent(),
+
+            const SizedBox(height: 12),
+
+            // REPONSE BRUTE
+            const Divider(),
+
+            const Text(
+              'RÉPONSE ELM BRUTE',
+              style: TextStyle(
+                fontWeight: FontWeight.bold,
+                fontSize: 12,
+              ),
+            ),
+
+            Text(
+              raw.isEmpty ? '--' : raw,
+              style: const TextStyle(fontSize: 10),
+            ),
+
+            const SizedBox(height: 12),
+
+            // FIL DE L'EAU - TOUT EN BAS
+            eventHistory(),
+          ],
+        ),
+      ),
+    );
+  }
+}
