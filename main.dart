@@ -10,14 +10,22 @@ const cmdPrefix = '3081000';
 const normalThresholds = [18.0, 23.0, 32.0, 38.0];
 const normalSpeeds = [3, 4, 5, 6];
 
-const powerThresholds = [25.0, 30.0];
-const powerSpeeds = [5, 6];
+// Courbe Power : 4 dès 18°C, 5 dès 23°C, 6 dès 30°C
+const powerThresholds = [18.0, 23.0, 30.0];
+const powerSpeeds = [4, 5, 6];
 
 const hyst = 2.0;
 
-// [MODIF] Nombre de trames ratées consécutives tolérées
+// Nombre de trames ratées consécutives tolérées
 // avant de considérer les données perdues (le ventilo garde sa vitesse).
 const maxFails = 3;
+
+// [MODIF 4] Lecture des blocs HV (21D0) tous les N cycles de polling.
+// 2 = environ toutes les 1,6 s. Mets 1 pour chaque cycle.
+const cellEvery = 2;
+
+// [MODIF 4] Au-delà de ce délai sans lecture valide, l'affichage repasse à "--"
+const cellStale = Duration(seconds: 10);
 
 const defaultHost = '192.168.0.10';
 const defaultPort = '35000';
@@ -42,7 +50,7 @@ class Elm {
   final _buf = StringBuffer();
   Completer<String>? _c;
 
-  // [MODIF] File d'attente : une seule commande à la fois sur le socket
+  // File d'attente : une seule commande à la fois sur le socket
   Future<void> _last = Future.value();
 
   bool get ok => _s != null;
@@ -95,7 +103,7 @@ class Elm {
     );
   }
 
-  // [MODIF] send() est sérialisé : plus de collision entre tick(),
+  // send() est sérialisé : plus de collision entre tick(),
   // disconnect() et la commande de relâchement du ventilo.
   Future<String> send(String cmd, {int ms = 1500}) {
     final prev = _last;
@@ -129,7 +137,7 @@ class Elm {
         _c = null;
       }
 
-      // [MODIF] Laisse arriver une réponse tardive puis vide le buffer
+      // Laisse arriver une réponse tardive puis vide le buffer
       // pour qu'elle ne pollue pas la commande suivante.
       await Future.delayed(const Duration(milliseconds: 250));
       _buf.clear();
@@ -147,7 +155,8 @@ class Elm {
 }
 
 // ---------- DECRYPTAGE DES DONNEES ----------
-List<int>? parse(String r) {
+// [MODIF 4] parse() accepte maintenant le PID attendu (0xCF, 0xD0...)
+List<int>? parse(String r, int pid) {
   final bytes = <int>[];
 
   for (var line in r.split(RegExp(r'[\r\n]+'))) {
@@ -176,16 +185,15 @@ List<int>? parse(String r) {
     }
   }
 
-  // [MODIF] L'en-tête 61 CF doit être au DEBUT de la réponse,
-  // plus de recherche n'importe où dans les données.
-  if (bytes.length >= 2 && bytes[0] == 0x61 && bytes[1] == 0xCF) {
+  // L'en-tête 61 <PID> doit être au DEBUT de la réponse.
+  if (bytes.length >= 2 && bytes[0] == 0x61 && bytes[1] == pid) {
     return bytes.sublist(2);
   }
 
   return null;
 }
 
-// [MODIF] Vérifie qu'une réponse à la commande ventilo n'est pas une erreur
+// Vérifie qu'une réponse à la commande ventilo n'est pas une erreur
 bool cmdOk(String r) {
   final u = r.toUpperCase().replaceAll(RegExp(r'\s+'), '');
 
@@ -210,6 +218,11 @@ bool cmdOk(String r) {
 
 // ---------- CALCUL TEMPERATURE ----------
 double temp(List<int> d, int i) {
+  return (d[i] * 256 + d[i + 1]) / 100 - 327.68;
+}
+
+// [MODIF 4] Même formule pour les tensions de blocs
+double volt16(List<int> d, int i) {
   return (d[i] * 256 + d[i + 1]) / 100 - 327.68;
 }
 
@@ -270,7 +283,7 @@ class _HomeState extends State<Home> {
   DateTime? lastValidEcuAt;
 
   int fails = 0;
-  int cmdFails = 0; // [MODIF] échecs consécutifs d'acquittement commande
+  int cmdFails = 0; // échecs consécutifs d'acquittement commande
   int level = 0;
   int manual = 0;
   int want = 0;
@@ -285,7 +298,20 @@ class _HomeState extends State<Home> {
   double? intakeTemp;
 
   int? fan;
-  double? volt;
+
+  // Tension batterie auxiliaire 12 V
+  double? auxVolt;
+
+  // [MODIF 4] Blocs batterie HV (lecture 21D0)
+  int tickCount = 0;
+  double? cellMinV;
+  double? cellMaxV;
+  int? cellMinNo;
+  int? cellMaxNo;
+  DateTime? cellsAt;
+
+  // [MODIF 4] Affichage du descriptif de régulation (masqué par défaut)
+  bool showHelp = false;
 
   // ---------- HISTORIQUE ----------
   final List<String> events = [];
@@ -320,7 +346,7 @@ class _HomeState extends State<Home> {
   }
 
   // ---------- RELACHEMENT DU VENTILO ----------
-  // [MODIF] Envoie la commande 0 en best-effort (jamais bloquant)
+  // Envoie la commande 0 en best-effort (jamais bloquant)
   Future<void> releaseFan() async {
     if (!elm.ok) return;
 
@@ -371,7 +397,7 @@ class _HomeState extends State<Home> {
     loop?.cancel();
     ecuWatchdog?.cancel();
 
-    // [MODIF] Tente de rendre la main avant de couper la liaison
+    // Tente de rendre la main avant de couper la liaison
     await releaseFan();
 
     connected = false;
@@ -443,7 +469,7 @@ class _HomeState extends State<Home> {
           throw 'Pas de réponse à $c';
         }
 
-        // [MODIF] Toutes les commandes AT (sauf ATZ) doivent répondre OK
+        // Toutes les commandes AT (sauf ATZ) doivent répondre OK
         if (c != 'ATZ' && !r.toUpperCase().contains('OK')) {
           throw 'Réponse invalide à $c : $r';
         }
@@ -468,6 +494,10 @@ class _HomeState extends State<Home> {
       level = 0;
       want = 0;
       active = false;
+
+      // [MODIF 4] Remise à zéro de la lecture des blocs
+      tickCount = 0;
+      cellsAt = null;
 
       status = 'ELM327 connecté - Recherche ECU';
 
@@ -537,7 +567,7 @@ class _HomeState extends State<Home> {
 
     addEvent('Coupure connexion Wi-Fi / ELM327');
 
-    // [MODIF] Si le socket répond encore, on rend la main au ventilo
+    // Si le socket répond encore, on rend la main au ventilo
     await releaseFan();
 
     elm.close();
@@ -559,7 +589,7 @@ class _HomeState extends State<Home> {
     loop?.cancel();
     ecuWatchdog?.cancel();
 
-    // [MODIF] connected = false AVANT le relâchement : un tick() en cours
+    // connected = false AVANT le relâchement : un tick() en cours
     // ne pourra plus renvoyer de commande derrière.
     connected = false;
 
@@ -586,6 +616,44 @@ class _HomeState extends State<Home> {
     if (mounted) setState(() {});
   }
 
+  // ---------- [MODIF 4] LECTURE DES BLOCS HV (21D0) ----------
+  // N'influence JAMAIS le pilotage du ventilo ni le watchdog ECU :
+  // un échec ici est simplement ignoré (l'affichage passe à "--"
+  // après cellStale).
+  Future<void> readCells() async {
+    try {
+      final r = await elm.send('21D0', ms: 1200);
+
+      if (shutdownTriggered || !connected) return;
+
+      final d = parse(r, 0xD0);
+
+      if (d == null || d.length < 15) return;
+
+      final vMin = volt16(d, 9);   // J,K : tension la plus basse
+      final noMin = d[11];         // L   : n° du bloc le plus bas
+      final vMax = volt16(d, 12);  // M,N : tension la plus haute
+      final noMax = d[14];         // O   : n° du bloc le plus haut
+
+      // Contrôle de vraisemblance (un bloc NiMH est autour de 6-9 V)
+      if (!vMin.isFinite ||
+          !vMax.isFinite ||
+          vMin <= 0 ||
+          vMax > 20 ||
+          vMax < vMin) {
+        return;
+      }
+
+      cellMinV = vMin;
+      cellMaxV = vMax;
+      cellMinNo = noMin;
+      cellMaxNo = noMax;
+      cellsAt = DateTime.now();
+    } catch (_) {
+      // ignoré volontairement
+    }
+  }
+
   // ---------- LECTURE ET PILOTAGE ----------
   Future<void> tick() async {
     if (ticking ||
@@ -597,7 +665,7 @@ class _HomeState extends State<Home> {
 
     ticking = true;
 
-    // [MODIF] try / catch / finally : ticking est toujours remis à false
+    // try / catch / finally : ticking est toujours remis à false
     try {
       final r = await elm.send('21CF');
 
@@ -605,7 +673,7 @@ class _HomeState extends State<Home> {
 
       raw = r.replaceAll(RegExp(r'\s+'), ' ');
 
-      final d = parse(r);
+      final d = parse(r, 0xCF);
       var dataValid = false;
 
       if (d != null && d.length >= 16) {
@@ -633,7 +701,9 @@ class _HomeState extends State<Home> {
           );
 
           fan = d[8];
-          volt = 0.2 * d[2] - 25.6;
+
+          // Octet D (d[3]) = batterie auxiliaire 12 V
+          auxVolt = 0.2 * d[3] - 25.6;
 
           fails = 0;
           dataValid = true;
@@ -686,10 +756,10 @@ class _HomeState extends State<Home> {
         }
       }
 
-      // [MODIF] Trame ratée mais tolérée : on garde want et level
+      // Trame ratée mais tolérée : on garde want et level
       final holding = !dataValid && fails < maxFails;
 
-      // [MODIF] Données définitivement perdues : on relâche
+      // Données définitivement perdues : on relâche
       final lost = !dataValid && fails >= maxFails;
 
       if (holding) {
@@ -722,551 +792,3 @@ class _HomeState extends State<Home> {
             level,
             thresholds,
           );
-
-          want = level == 0
-              ? 0
-              : speeds[level - 1];
-        }
-      }
-
-      // ---------- ENVOI COMMANDE ----------
-      if (shutdownTriggered || !connected) return;
-
-      final cr = await elm.send('$cmdPrefix$want', ms: 600);
-
-      if (shutdownTriggered || !connected) return;
-
-      // [MODIF] Le pilotage n'est "actif" que si la commande est acquittée
-      if (cmdOk(cr)) {
-        cmdFails = 0;
-        active = true;
-      } else {
-        cmdFails++;
-
-        if (cmdFails >= maxFails && active) {
-          active = false;
-          addEvent('Commande ventilo non acquittée : $cr');
-        }
-      }
-
-    } catch (e) {
-      status = 'Erreur : $e';
-
-      if (!elm.ok) {
-        await handleConnectionLost();
-      }
-    } finally {
-      ticking = false;
-
-      if (mounted && !shutdownTriggered) {
-        setState(() {});
-      }
-    }
-  }
-
-  // ---------- COULEUR TEMPERATURE ----------
-  Color tc(double v) {
-    return v < 18
-        ? Colors.greenAccent
-        : (v < 38
-            ? Colors.amber
-            : Colors.redAccent);
-  }
-
-  // [MODIF] Couleur du halo sans withOpacity (déprécié), compatible
-  // avec toutes les versions de Flutter.
-  static const Color glowColor = Color.fromRGBO(105, 240, 174, 0.7);
-
-  // ---------- LED CONNEXION ECU ----------
-  Widget ecuLed() {
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        Container(
-          width: 15,
-          height: 15,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            color: ecuAlive
-                ? Colors.greenAccent
-                : Colors.grey,
-            boxShadow: ecuAlive
-                ? [
-                    const BoxShadow(
-                      color: glowColor,
-                      blurRadius: 10,
-                      spreadRadius: 2,
-                    ),
-                  ]
-                : [],
-          ),
-        ),
-        const SizedBox(width: 8),
-        Text(
-          ecuAlive
-              ? 'ECU CONNECTÉ'
-              : 'ECU NON CONNECTÉ',
-          style: TextStyle(
-            fontSize: 13,
-            fontWeight: FontWeight.bold,
-            color: ecuAlive
-                ? Colors.greenAccent
-                : Colors.grey,
-          ),
-        ),
-      ],
-    );
-  }
-
-  // ---------- LED PILOTAGE APPLICATION ----------
-  Widget poolingLed() {
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        Container(
-          width: 14,
-          height: 14,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            color: active ? Colors.greenAccent : Colors.grey,
-            boxShadow: active
-                ? [
-                    const BoxShadow(
-                      color: glowColor,
-                      blurRadius: 10,
-                      spreadRadius: 2,
-                    ),
-                  ]
-                : [],
-          ),
-        ),
-        const SizedBox(width: 8),
-        Text(
-          active
-              ? 'PILOTAGE APPLICATION ACTIF'
-              : 'PILOTAGE APPLICATION INACTIF',
-          style: TextStyle(
-            fontSize: 12,
-            fontWeight: FontWeight.bold,
-            color: active ? Colors.greenAccent : Colors.grey,
-          ),
-        ),
-      ],
-    );
-  }
-
-  // ---------- BOUTONS COURBES ----------
-  Widget curveButtons() {
-    return Row(
-      children: [
-        Expanded(
-          child: FilledButton(
-            onPressed: () {
-              setState(() {
-                curve = 'normal';
-                mode = 'auto';
-                level = 0;
-
-                addEvent('Sélection courbe NORMALE');
-              });
-            },
-            style: FilledButton.styleFrom(
-              backgroundColor:
-                  curve == 'normal' && mode == 'auto'
-                      ? Colors.green.shade800
-                      : Colors.grey.shade800,
-            ),
-            child: const Text('COURBE NORMALE'),
-          ),
-        ),
-
-        const SizedBox(width: 8),
-
-        Expanded(
-          child: FilledButton(
-            onPressed: () {
-              setState(() {
-                curve = 'power';
-                mode = 'auto';
-                level = 0;
-
-                addEvent('Sélection courbe POWER');
-              });
-            },
-            style: FilledButton.styleFrom(
-              backgroundColor:
-                  curve == 'power' && mode == 'auto'
-                      ? Colors.deepOrange.shade800
-                      : Colors.grey.shade800,
-            ),
-            child: const Text('COURBE POWER'),
-          ),
-        ),
-      ],
-    );
-  }
-
-  // ---------- MODE MANUEL ----------
-  Widget manualButton() {
-    return OutlinedButton(
-      onPressed: () {
-        setState(() {
-          if (mode == 'manuel') {
-            mode = 'auto';
-            level = 0;
-
-            addEvent('Retour régulation automatique');
-          } else {
-            mode = 'manuel';
-            level = 0;
-
-            addEvent('Passage en mode manuel');
-          }
-        });
-      },
-      child: Text(
-        mode == 'manuel'
-            ? 'REPRENDRE LA COURBE AUTOMATIQUE'
-            : 'PASSER EN MODE MANUEL',
-      ),
-    );
-  }
-
-  // ---------- HISTORIQUE ----------
-  Widget eventHistory() {
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(
-              'FIL DE L’EAU - COMMUNICATION ECU',
-              style: TextStyle(
-                fontWeight: FontWeight.bold,
-                fontSize: 14,
-              ),
-            ),
-
-            const Divider(),
-
-            if (events.isEmpty)
-              const Text(
-                'Aucun événement enregistré',
-                style: TextStyle(color: Colors.grey),
-              ),
-
-            for (final event in events)
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 4),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Icon(
-                      Icons.history,
-                      size: 15,
-                      color: Colors.blueGrey,
-                    ),
-
-                    const SizedBox(width: 7),
-
-                    Expanded(
-                      child: Text(
-                        event,
-                        style: const TextStyle(fontSize: 11),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-
-            const SizedBox(height: 8),
-
-            Align(
-              alignment: Alignment.centerRight,
-              child: TextButton(
-                onPressed: () {
-                  setState(() {
-                    events.clear();
-                  });
-                },
-                child: const Text('Effacer l’historique'),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  // ---------- FERMETURE ----------
-  @override
-  void dispose() {
-    autoReconnect = false;
-
-    retryTimer?.cancel();
-    loop?.cancel();
-    ecuWatchdog?.cancel();
-
-    elm.close();
-
-    WakelockPlus.disable();
-
-    super.dispose();
-  }
-
-  // ---------- INTERFACE ----------
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('Gestion ventilos by Toto'),
-      ),
-
-      body: SafeArea(
-        child: ListView(
-          padding: const EdgeInsets.all(12),
-          children: [
-
-            // CONNEXION
-            FilledButton(
-              onPressed: connecting
-                  ? null
-                  : (connected ? disconnect : () => connect()),
-              child: Text(
-                connecting
-                    ? 'Connexion...'
-                    : (connected ? 'Déconnecter' : 'Connecter'),
-              ),
-            ),
-
-            // STATUT
-            Padding(
-              padding: const EdgeInsets.all(8),
-              child: Text(
-                status,
-                textAlign: TextAlign.center,
-              ),
-            ),
-
-            // LED ECU
-            ecuLed(),
-
-            const SizedBox(height: 10),
-
-            // LED PILOTAGE
-            poolingLed(),
-
-            const SizedBox(height: 16),
-
-            // TEMPERATURE MAXIMALE
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 20),
-                child: Column(
-                  children: [
-                    const Text(
-                      'TEMPÉRATURE MAXIMALE BATTERIE',
-                      style: TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-
-                    const SizedBox(height: 8),
-
-                    Text(
-                      highestTemp == null
-                          ? '-- °C'
-                          : '${highestTemp!.toStringAsFixed(1)} °C',
-                      style: TextStyle(
-                        fontSize: 48,
-                        fontWeight: FontWeight.bold,
-                        color: highestTemp == null
-                            ? null
-                            : tc(highestTemp!),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-
-            // TEMPERATURE AIR ENTRANT
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.all(14),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    const Expanded(
-                      child: Text(
-                        'Air entrant batterie',
-                        style: TextStyle(fontSize: 15),
-                      ),
-                    ),
-
-                    Text(
-                      intakeTemp == null
-                          ? '-- °C'
-                          : '${intakeTemp!.toStringAsFixed(1)} °C',
-                      style: TextStyle(
-                        fontSize: 24,
-                        fontWeight: FontWeight.bold,
-                        color: intakeTemp == null
-                            ? null
-                            : tc(intakeTemp!),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-
-            const SizedBox(height: 8),
-
-            // INFORMATIONS
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceAround,
-              children: [
-                Text(
-                  'Ventilo : ${fan ?? '-'}/6',
-                  style: const TextStyle(fontSize: 16),
-                ),
-
-                Text(
-                  'Tension : ${volt == null ? '-' : volt!.toStringAsFixed(1)} V',
-                ),
-
-                Text('Commande : $want'),
-              ],
-            ),
-
-            const SizedBox(height: 18),
-
-            // COURBES AUTOMATIQUES
-            const Text(
-              'RÉGULATION AUTOMATIQUE',
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-
-            const SizedBox(height: 8),
-
-            curveButtons(),
-
-            const SizedBox(height: 8),
-
-            // MODE MANUEL
-            manualButton(),
-
-            const SizedBox(height: 12),
-
-            // VITESSES MANUELLES
-            if (mode == 'manuel') ...[
-              const Text(
-                'VITESSE VENTILATEUR MANUELLE',
-                textAlign: TextAlign.center,
-                style: TextStyle(fontWeight: FontWeight.bold),
-              ),
-
-              const SizedBox(height: 8),
-
-              Wrap(
-                alignment: WrapAlignment.center,
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  for (var i = 0; i <= 6; i++)
-                    SizedBox(
-                      width: 80,
-                      height: 56,
-                      child: manual == i
-                          ? FilledButton(
-                              onPressed: () {
-                                setState(() {
-                                  manual = i;
-                                });
-                              },
-                              child: Text('$i'),
-                            )
-                          : OutlinedButton(
-                              onPressed: () {
-                                setState(() {
-                                  manual = i;
-                                });
-                              },
-                              child: Text('$i'),
-                            ),
-                    ),
-                ],
-              ),
-
-              const SizedBox(height: 12),
-            ],
-
-            // EXPLICATION DES COURBES
-            const Divider(),
-
-            const Text(
-              'COURBE NORMALE\n'
-              'Vitesse 3 dès 18°C\n'
-              'Vitesse 4 dès 23°C\n'
-              'Vitesse 5 dès 32°C\n'
-              'Vitesse 6 dès 38°C',
-              style: TextStyle(fontSize: 12),
-            ),
-
-            const SizedBox(height: 8),
-
-            const Text(
-              'COURBE POWER\n'
-              'Vitesse 5 dès 25°C\n'
-              'Vitesse 6 dès 30°C',
-              style: TextStyle(fontSize: 12),
-            ),
-
-            const SizedBox(height: 8),
-
-            const Text(
-              'Hystérésis : 2°C\n'
-              'Polling : 800 ms\n'
-              'Tolérance : 3 trames ratées consécutives '
-              '(vitesse maintenue), puis ventilo relâché (0).\n'
-              'Fermeture automatique après 10 secondes '
-              'sans réponse ECU valide.\n'
-              'Sélection initiale : air entrant > 25°C = Power, '
-              'sinon Normal.',
-              style: TextStyle(fontSize: 12),
-            ),
-
-            const SizedBox(height: 12),
-
-            // REPONSE BRUTE
-            const Divider(),
-
-            const Text(
-              'RÉPONSE ELM BRUTE',
-              style: TextStyle(
-                fontWeight: FontWeight.bold,
-                fontSize: 12,
-              ),
-            ),
-
-            Text(
-              raw.isEmpty ? '--' : raw,
-              style: const TextStyle(fontSize: 10),
-            ),
-
-            const SizedBox(height: 12),
-
-            // FIL DE L'EAU - TOUT EN BAS
-            eventHistory(),
-          ],
-        ),
-      ),
-    );
-  }
-}
