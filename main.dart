@@ -2,6 +2,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 // ---------- REGLAGES ----------
@@ -14,8 +15,11 @@ const hyst = 3.0;
 
 const defaultHost = '192.168.0.10';
 const defaultPort = '35000';
-const reconnectDelay = Duration(seconds: 5);
+
+const reconnectDelay = Duration(seconds: 2);
 const pollDelay = Duration(milliseconds: 500);
+const ecuWatchdogDelay = Duration(milliseconds: 250);
+const ecuTimeout = Duration(seconds: 5);
 
 // ---------- APPLICATION ----------
 void main() {
@@ -169,7 +173,6 @@ int autoLevel(double t, int cur) {
     }
   }
 
-  // Hysteresis lors de la descente
   if (target < cur) {
     final releaseThreshold = thresholds[cur - 1] - hyst;
 
@@ -199,19 +202,22 @@ class _HomeState extends State<Home> {
 
   Timer? loop;
   Timer? retryTimer;
+  Timer? ecuWatchdog;
 
   bool ticking = false;
   bool active = false;
   bool connected = false;
   bool connecting = false;
   bool autoReconnect = true;
+  bool shutdownTriggered = false;
+
+  DateTime? lastValidEcuAt;
 
   int fails = 0;
   int level = 0;
   int manual = 0;
   int want = 0;
 
-  // MODE AUTO PAR DEFAUT
   String mode = 'auto';
 
   String status = 'Démarrage...';
@@ -234,9 +240,72 @@ class _HomeState extends State<Home> {
     });
   }
 
+  // ---------- SURVEILLANCE ECU ----------
+  void startEcuWatchdog() {
+    // Ne jamais réinitialiser ce compteur
+    // lors d'une simple reconnexion Wi-Fi.
+    lastValidEcuAt ??= DateTime.now();
+
+    ecuWatchdog?.cancel();
+
+    ecuWatchdog = Timer.periodic(
+      ecuWatchdogDelay,
+      (_) {
+        if (shutdownTriggered || !mounted) return;
+
+        final last = lastValidEcuAt;
+
+        if (last == null) return;
+
+        final elapsed = DateTime.now().difference(last);
+
+        if (elapsed >= ecuTimeout) {
+          closeApplication();
+        }
+      },
+    );
+  }
+
+  // ---------- FERMETURE AUTOMATIQUE ANDROID ----------
+  Future<void> closeApplication() async {
+    if (shutdownTriggered) return;
+
+    shutdownTriggered = true;
+
+    autoReconnect = false;
+
+    retryTimer?.cancel();
+    loop?.cancel();
+    ecuWatchdog?.cancel();
+
+    connected = false;
+    connecting = false;
+    active = false;
+    ticking = false;
+    want = 0;
+    level = 0;
+
+    status = 'ECU absent depuis 5 secondes - Fermeture...';
+
+    elm.close();
+
+    await WakelockPlus.disable();
+
+    if (mounted) {
+      setState(() {});
+    }
+
+    await Future.delayed(
+      const Duration(milliseconds: 300),
+    );
+
+    // Ferme l'activité Android.
+    SystemNavigator.pop();
+  }
+
   // ---------- CONNEXION ----------
   Future<void> connect({bool automatic = false}) async {
-    if (connecting || connected) return;
+    if (connecting || connected || shutdownTriggered) return;
 
     if (!automatic) {
       autoReconnect = true;
@@ -257,7 +326,6 @@ class _HomeState extends State<Home> {
         int.parse(port.text.trim()),
       );
 
-      // Initialisation ELM327
       final commands = [
         'ATZ',
         'ATE0',
@@ -280,18 +348,26 @@ class _HomeState extends State<Home> {
         }
       }
 
-      if (!autoReconnect || !mounted) {
+      if (!autoReconnect || !mounted || shutdownTriggered) {
         elm.close();
         return;
       }
 
       await WakelockPlus.enable();
 
+      if (shutdownTriggered) {
+        elm.close();
+        return;
+      }
+
       connected = true;
       fails = 0;
       level = 0;
       active = false;
       status = 'Connecté - Mode Auto';
+
+      // Démarrage de la surveillance ECU.
+      startEcuWatchdog();
 
       loop?.cancel();
 
@@ -305,7 +381,7 @@ class _HomeState extends State<Home> {
       active = false;
       status = 'Connexion impossible : $e';
 
-      if (autoReconnect) {
+      if (autoReconnect && !shutdownTriggered) {
         scheduleReconnect();
       }
     } finally {
@@ -321,14 +397,17 @@ class _HomeState extends State<Home> {
   void scheduleReconnect() {
     retryTimer?.cancel();
 
-    if (!autoReconnect || !mounted) return;
+    if (!autoReconnect || !mounted || shutdownTriggered) return;
 
-    status = 'Nouvel essai dans 5 secondes...';
+    status = 'Nouvel essai dans 2 secondes...';
 
     if (mounted) setState(() {});
 
     retryTimer = Timer(reconnectDelay, () {
-      if (mounted && autoReconnect && !connected) {
+      if (mounted &&
+          autoReconnect &&
+          !connected &&
+          !shutdownTriggered) {
         connect(automatic: true);
       }
     });
@@ -336,6 +415,8 @@ class _HomeState extends State<Home> {
 
   // ---------- PERTE DE CONNEXION ----------
   Future<void> handleConnectionLost() async {
+    if (shutdownTriggered) return;
+
     loop?.cancel();
 
     connected = false;
@@ -346,7 +427,7 @@ class _HomeState extends State<Home> {
 
     await WakelockPlus.disable();
 
-    if (autoReconnect) {
+    if (autoReconnect && !shutdownTriggered) {
       scheduleReconnect();
     }
 
@@ -359,6 +440,7 @@ class _HomeState extends State<Home> {
 
     retryTimer?.cancel();
     loop?.cancel();
+    ecuWatchdog?.cancel();
 
     if (elm.ok && active) {
       try {
@@ -372,6 +454,8 @@ class _HomeState extends State<Home> {
     level = 0;
     want = 0;
 
+    lastValidEcuAt = null;
+
     elm.close();
 
     await WakelockPlus.disable();
@@ -383,12 +467,22 @@ class _HomeState extends State<Home> {
 
   // ---------- LECTURE ET PILOTAGE ----------
   Future<void> tick() async {
-    if (ticking || !elm.ok || !connected) return;
+    if (ticking ||
+        !elm.ok ||
+        !connected ||
+        shutdownTriggered) {
+      return;
+    }
 
     ticking = true;
 
     try {
       final r = await elm.send('21CF');
+
+      if (shutdownTriggered) {
+        ticking = false;
+        return;
+      }
 
       raw = r.replaceAll(RegExp(r'\s+'), ' ');
 
@@ -402,7 +496,6 @@ class _HomeState extends State<Home> {
           temp(d, 14),
         ];
 
-        // Validation des trois sondes
         if (temps.every(
           (v) => v.isFinite && v >= -40 && v <= 120,
         )) {
@@ -413,6 +506,10 @@ class _HomeState extends State<Home> {
           fails = 0;
           dataValid = true;
           status = 'OK';
+
+          // Seule une réponse ECU valide
+          // remet le compteur à zéro.
+          lastValidEcuAt = DateTime.now();
         }
       }
 
@@ -424,7 +521,6 @@ class _HomeState extends State<Home> {
         }
       }
 
-      // Température maximale des trois sondes
       final m = dataValid
           ? t.whereType<double>().reduce(
               (a, b) => a > b ? a : b,
@@ -438,7 +534,6 @@ class _HomeState extends State<Home> {
         if (!valid) {
           want = 0;
         } else {
-          // Sécurité : vitesse maximale à partir de 45 °C
           want = (m >= 45.0 && manual < 6)
               ? 6
               : manual;
@@ -465,9 +560,13 @@ class _HomeState extends State<Home> {
         level = 0;
       }
 
-      // Envoi de la commande
       if (mode != 'ecu' || active) {
         await elm.send('$cmdPrefix$want', ms: 600);
+
+        if (shutdownTriggered) {
+          ticking = false;
+          return;
+        }
 
         active = mode != 'ecu';
       }
@@ -484,7 +583,9 @@ class _HomeState extends State<Home> {
 
     ticking = false;
 
-    if (mounted) setState(() {});
+    if (mounted && !shutdownTriggered) {
+      setState(() {});
+    }
   }
 
   // ---------- COULEUR TEMPERATURE ----------
@@ -564,6 +665,7 @@ class _HomeState extends State<Home> {
 
     retryTimer?.cancel();
     loop?.cancel();
+    ecuWatchdog?.cancel();
 
     elm.close();
 
@@ -740,7 +842,7 @@ class _HomeState extends State<Home> {
               'vitesse 5 dès 32 °C, '
               'vitesse 6 dès 38 °C. '
               'Descente avec hystérésis de ${hyst.toInt()} °C. '
-              'Garde l’application ouverte à l’écran.',
+              'Fermeture automatique si absence ECU pendant 5 secondes.',
               style: const TextStyle(fontSize: 12),
             ),
 
